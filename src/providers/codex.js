@@ -1,0 +1,516 @@
+'use strict';
+
+const { setTimeout: delay } = require('node:timers/promises');
+const path = require('node:path');
+const { realpath } = require('node:fs/promises');
+const { communicate } = require('./process');
+const { nativeIdPattern } = require('../native-conversations');
+const { questionFromReply, questionToolName } = require('../user-question');
+const { imageUrl } = require('../attachments');
+const { hasReference } = require('../renderer/markdown');
+const { screenshotResult } = require('./screenshot-result');
+const { createReasoningFeed } = require('./reasoning');
+const { openNativeThread, forkNativeThread, finalAnswer, toolDirectory } = require('./codex-session');
+const { createCodexWorkerFeed } = require('./codex-workers');
+const { openCodexHostBridge } = require('./codex-host-bridge');
+const workspace = require('./workspace');
+const { commandAvailable, commandTool, runCommand } = require('./command');
+const { reasoningModes, usageWindow, usageSummary, imageInputCapability } = require('./capabilities');
+const { detectUsageLimit } = require('../usage-limit');
+
+// Use a private stdio server, never the shared daemon or its thread list.
+const args = ['app-server', '--stdio', '-c', 'web_search="disabled"', '-c', 'notify=[]'];
+for (const feature of ['apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2',
+  'shell_tool', 'unified_exec', 'computer_use', 'memories', 'code_mode']) {
+  args.push('-c', `features.${feature}=false`);
+}
+const loginMessage = 'Sign in with your ChatGPT account using codex login.';
+const routingTimeout = 'workspace routing discovery timed out';
+const activeNativeSessions = new Set();
+
+class WorkspaceRoutingTimeout extends Error {
+  constructor(cause) {
+    super('Codex timed out connecting to your ChatGPT workspace.', { cause });
+  }
+}
+
+class AccountReadRetry extends Error {}
+
+async function readAccount(call, signal, retryRead) {
+  signal?.throwIfAborted();
+  try {
+    return await call('account/read', { refreshToken: false });
+  } catch (error) {
+    if (error.message === routingTimeout && retryRead) return readAccount(call, signal, false);
+    if (error.message !== routingTimeout && error.code !== 'ETIMEDOUT') throw error;
+    throw new WorkspaceRoutingTimeout(error);
+  }
+}
+
+async function connect(command, options, work) {
+  const launchArgs = [...args, '-c', `features.image_generation=${options.imageGeneration === true}`];
+  const open = retryRead => communicate(command, launchArgs, options, async ({ ask, send }) => {
+    let seq = 0;
+    const call = (method, params) => {
+      const id = ++seq;
+      return ask(id, { id, method, params });
+    };
+    const initialized = await call('initialize', { clientInfo: { name: 'convoke', title: 'Convoke', version: '1.0.0' },
+      capabilities: { experimentalApi: true } });
+    send({ method: 'initialized' });
+    const accountState = options.metadataOnly ? {} : await readAccount(call, options.signal, retryRead);
+    if (!options.metadataOnly && !Object.hasOwn(accountState ?? {}, 'account')) {
+      throw new Error('Codex could not confirm your ChatGPT sign-in. Try again in a moment.');
+    }
+    options.signal?.throwIfAborted();
+    if (retryRead && options.onRoutingRetry && accountState.account === null && accountState.requiresOpenaiAuth !== false) {
+      throw new AccountReadRetry();
+    }
+    return work(call, accountState.account, initialized?.codexHome);
+  });
+  try {
+    return await open(true);
+  } catch (error) {
+    // Both errors are raised by the account check before work can touch a thread.
+    // Recover a foreground send with one fresh private server after closing the first.
+    if (!(error instanceof WorkspaceRoutingTimeout || error instanceof AccountReadRetry) || !options.onRoutingRetry) throw error;
+    options.signal?.throwIfAborted();
+    options.onRoutingRetry();
+    await delay(750, undefined, { signal: options.signal });
+    return open(false);
+  }
+}
+
+async function browserSignIn(command, { cwd, signal, openExternal }) {
+  let loginId;
+  let finish;
+  const earlyCompletions = new Map();
+  const completion = new Promise(resolve => { finish = resolve; });
+  return connect(command, { cwd, signal, metadataOnly: true, onMessage(message) {
+    const result = message.params;
+    if (message.method !== 'account/login/completed' || typeof result?.loginId !== 'string') return;
+    if (loginId === undefined) earlyCompletions.set(result.loginId, result.success === true);
+    else if (result.loginId === loginId) finish(result.success === true);
+  } }, async call => {
+    const response = await call('account/login/start', { type: 'chatgpt' });
+    if (response?.type !== 'chatgpt' || typeof response.loginId !== 'string' || !response.loginId) {
+      throw new Error('Codex returned an invalid ChatGPT sign-in request.');
+    }
+    loginId = response.loginId;
+    if (earlyCompletions.has(loginId)) finish(earlyCompletions.get(loginId));
+    earlyCompletions.clear();
+    const url = new URL(response.authUrl);
+    if (url.protocol !== 'https:' || url.port || url.username || url.password ||
+        !['auth.openai.com', 'chatgpt.com'].includes(url.hostname)) {
+      throw new Error('Codex returned an unexpected sign-in destination.');
+    }
+    signal?.throwIfAborted();
+    await openExternal(url.href);
+    return completion;
+  });
+}
+
+async function discover(command, options) {
+  return connect(command, options, async (call, account) => {
+    if (account?.type !== 'chatgpt') return { authenticated: false, models: [], status: 'sign_in', message: loginMessage };
+    const { config } = await call('config/read', { cwd: options.cwd, includeLayers: false });
+    const configuredEffort = config?.model_reasoning_effort;
+    const models = [];
+    const seen = new Set();
+    let cursor = null;
+    do {
+      const page = await call('model/list', { cursor, limit: 100, includeHidden: false, modelProvider: 'openai' });
+      for (const m of page.data || []) {
+        const id = m.model || m.id;
+        if (m.hidden || !id || models.some(model => model.id === id)) continue;
+        models.push({ id, label: m.displayName || id, source: 'Codex model/list', supportsImageInput: imageInputCapability(m),
+          description: m.description || '', isDefault: !!m.isDefault,
+          serviceTiers: (m.serviceTiers || []).filter(tier => /^(priority|fast|ultrafast)$/.test(tier.id))
+            .map(({ id, name, description }) => ({ id, label: name, description })),
+          reasoningModes: reasoningModes((m.supportedReasoningEfforts || []).map(e => e.reasoningEffort)),
+          defaultReasoningMode: configuredEffort || m.defaultReasoningEffort || '' });
+      }
+      cursor = page.nextCursor;
+      if (cursor && seen.has(cursor)) throw new Error('Codex returned a repeated model-list cursor.');
+      seen.add(cursor);
+    } while (cursor);
+    models.sort((a,b) => Number(b.isDefault) - Number(a.isDefault));
+    return { authenticated: true, models, status: models.length ? 'ready' : 'unavailable',
+      message: models.length ? 'Models reported by your signed-in Codex CLI.' : 'Your signed-in CLI returned no visible models.' };
+  });
+}
+
+async function accountUsage(command, options) {
+  return connect(command, options, async (call, account) => {
+    if (account?.type !== 'chatgpt') return { windows: [], status: 'sign_in', message: loginMessage };
+    const report = await call('account/rateLimits/read', {});
+    const bucket = report.rateLimitsByLimitId?.codex || report.rateLimits;
+    const summary = usageSummary([bucket?.primary, bucket?.secondary].filter(Boolean).map(w => {
+      const mins = w.windowDurationMins;
+      const label = mins === 10080 ? 'Weekly' : mins === 300 ? '5h' : mins > 0 ? `${mins} min` : 'Usage window';
+      const reset = Number.isFinite(w.resetsAt) ? new Date(w.resetsAt * 1000).toISOString() : null;
+      return usageWindow(label, mins, w.usedPercent, reset);
+    }));
+    const credits = bucket?.credits ?? report.rateLimits?.credits;
+    const balance = typeof credits?.balance === 'string' ? credits.balance.trim() : '';
+    const remaining = /^-?\d+(?:\.\d+)?$/.test(balance) ? Number(balance) : NaN;
+    if (credits?.unlimited !== true && Number.isFinite(remaining)) {
+      return { ...summary, status: 'ready', balance: { kind: 'credits', remaining } };
+    }
+    return summary;
+  });
+}
+
+async function forkNative(command, options) {
+  if (activeNativeSessions.has(options.sourceId?.toLowerCase())) return null;
+  return connect(command, { cwd: options.privateCwd, signal: options.signal }, (call, _account, codexHome) =>
+    forkNativeThread(call, options, codexHome));
+}
+
+async function restoreNativeTitles(command, { cwd, home, sessions, signal }) {
+  const candidates = new Map();
+  for (const { nativeId, title } of sessions) {
+    if (typeof nativeId !== 'string' || !nativeIdPattern.test(nativeId) || typeof title !== 'string') continue;
+    const name = title.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 250);
+    if (name) candidates.set(nativeId.toLowerCase(), name);
+  }
+  if (!candidates.size) return { updated: 0, unavailable: 0 };
+  return connect(command, { cwd, signal, metadataOnly: true }, async (call, _account, codexHome) => {
+    if (!path.isAbsolute(codexHome || '') || path.relative(await realpath(home), await realpath(codexHome))) {
+      return { updated: 0, unavailable: candidates.size };
+    }
+    let updated = 0;
+    let unavailable = 0;
+    for (const [threadId, name] of candidates) {
+      signal?.throwIfAborted();
+      try {
+        const { thread } = await call('thread/read', { threadId });
+        if (thread?.id?.toLowerCase() !== threadId || thread.ephemeral !== false || thread.status?.type === 'active') {
+          unavailable++;
+          continue;
+        }
+        if (thread.name) continue;
+        await call('thread/name/set', { threadId, name });
+        updated++;
+      } catch {
+        signal?.throwIfAborted();
+        unavailable++;
+      }
+    }
+    return { updated, unavailable };
+  });
+}
+
+function normalizedUsage(raw) {
+  const usage = {};
+  if (!raw) return usage;
+  const mapping = { inputTokens: 'inputTokens', outputTokens: 'outputTokens', cachedInputTokens: 'cachedInputTokens',
+    cacheWriteInputTokens: 'cacheCreationInputTokens', reasoningOutputTokens: 'reasoningTokens', totalTokens: 'totalTokens' };
+  for (const [field, key] of Object.entries(mapping)) {
+    if (Number.isFinite(raw[field])) usage[key] = raw[field];
+  }
+  return usage;
+}
+
+function turnInput(text, images = []) {
+  return [{ type: 'text', text, text_elements: [] }, ...images.map(item => ({ type: 'image', url: imageUrl(item) }))];
+}
+
+function generatedImageReference(item, home, threadId) {
+  if (item?.type !== 'imageGeneration' || item.status !== 'completed' || !nativeIdPattern.test(threadId || '') ||
+      typeof home !== 'string' || !path.isAbsolute(home) || typeof item.savedPath !== 'string' || !path.isAbsolute(item.savedPath)) return null;
+  const filename = path.relative(path.join(home, 'generated_images', threadId), item.savedPath);
+  if (!/^[a-z0-9_-]{1,240}\.(?:png|gif)$/i.test(filename)) return null;
+  return `generated_images/${threadId}/${filename}`;
+}
+
+async function run(command, options) {
+  const { cwd, privateCwd, prompt, model, reasoningMode, signal, onEvent, toolsDisabled, nativeSession } = options;
+  const imageGeneration = !toolsDisabled && options.imageGeneration !== false;
+  const hostCommandAvailable = commandAvailable(options);
+  const dynamicTools = toolsDisabled ? [] : [...workspace.tools];
+  if (hostCommandAvailable) dynamicTools.push(commandTool);
+  const mcpTools = toolsDisabled ? [] : options.mcp?.tools || [];
+  dynamicTools.push(...mcpTools);
+  const reasoning = createReasoningFeed(onEvent);
+  const receiveWorkerEvent = createCodexWorkerFeed(onEvent);
+  const messages = new Map();
+  const generatedImages = new Set();
+  const pendingCommands = new Map();
+  let usage = {};
+  let claimedSession;
+  let priorUsage;
+  let threadId;
+  let imageHome;
+  let activeTurnId;
+  let hostBridge;
+  let queuedMessages;
+  let releaseSteer;
+  let rateLimits;
+  let turnFinished = false;
+  let resolveTurn;
+  const completed = new Promise(resolve => { resolveTurn = resolve; });
+  function claimSession(id) {
+    const key = id.toLowerCase();
+    if (key === claimedSession) return;
+    if (activeNativeSessions.has(key)) throw new Error('This Codex chat is already running in Convoke.');
+    activeNativeSessions.add(key);
+    claimedSession = key;
+  }
+  function message(id) {
+    if (!messages.has(id)) messages.set(id, { type: 'agentMessage', text: '', phase: null });
+    return messages.get(id);
+  }
+  function recordGeneratedImage(item) {
+    if (!imageGeneration || item?.type !== 'imageGeneration' || typeof item.id !== 'string' ||
+        !['completed', 'failed'].includes(item.status)) return;
+    const reference = generatedImageReference(item, imageHome, threadId);
+    if (reference && generatedImages.has(reference)) return;
+    if (reference) generatedImages.add(reference);
+    onEvent({ type: 'image_generation_activity', id: item.id, status: item.status,
+      ...(reference && { reference }) });
+  }
+  function executeHostTool(name, input, toolSignal) {
+    if (name === commandTool.name) return runCommand(input, { ...options, signal: toolSignal });
+    if (mcpTools.some(tool => tool.name === name)) return options.mcp.execute(name, input, toolSignal);
+    onEvent({ type: 'status', text: `Reading workspace · ${name}` });
+    return workspace.readWorkspace(cwd, name, input, file => {
+      onEvent({ type: 'workspace_file', path: file, tool: name });
+    });
+  }
+  async function onMessage(msg, send) {
+    let p = msg.params || {};
+    if (msg.method === 'account/rateLimits/updated') {
+      rateLimits = p.rateLimits;
+      return;
+    }
+    if (queuedMessages && (msg.id == null || p.threadId === threadId)) { queuedMessages.push([msg, send]); return; }
+    if (threadId && p.threadId === threadId && (nativeSession || activeTurnId)) {
+      // The server can stream before replying to turn/start. Handle only
+      // messages from the turn it actually assigned to this request.
+      const incomingTurn = p.turnId || p.turn?.id;
+      if (!activeTurnId || (incomingTurn && incomingTurn !== activeTurnId)) {
+        if (msg.id != null && msg.method) send({ id: msg.id, error: { code: -32601, message: 'This turn is unavailable in Convoke.' } });
+        return;
+      }
+    }
+    if (msg.method === 'serverRequest/resolved' && p.threadId === threadId) {
+      pendingCommands.get(p.requestId)?.abort();
+      return;
+    }
+    if (msg.id != null && msg.method) {
+      if (nativeSession && !toolsDisabled && msg.method === 'item/tool/call' && threadId && p.threadId === threadId &&
+          !p.namespace && p.tool === toolDirectory.name) {
+        if (p.arguments?.name === undefined) {
+          send({ id: msg.id, result: { contentItems: [{ type: 'inputText', text: JSON.stringify(dynamicTools) }], success: true } });
+          return;
+        }
+        p = { ...p, tool: p.arguments.name, arguments: p.arguments.arguments || {} };
+      }
+      if (msg.method === 'item/tool/call' && threadId && p.threadId === threadId && !p.namespace &&
+          dynamicTools.some(tool => tool.name === p.tool)) {
+        let success = true;
+        let text;
+        try {
+          if (pendingCommands.has(msg.id)) return;
+          const controller = new AbortController();
+          pendingCommands.set(msg.id, controller);
+          try {
+            const toolSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+            text = await executeHostTool(p.tool, p.arguments, toolSignal);
+            if (toolSignal.aborted) return;
+          } finally {
+            pendingCommands.delete(msg.id);
+          }
+        }
+        catch (err) {
+          if (err.name === 'AbortError') return;
+          success = false; text = err.message;
+        }
+        const image = screenshotResult(p.tool, text);
+        const contentItems = image ? [
+          ...(image.text ? [{ type: 'inputText', text: image.text }] : []),
+          { type: 'inputImage', imageUrl: imageUrl(image) },
+        ] : [{ type: 'inputText', text }];
+        send({ id: msg.id, result: { contentItems, success } });
+      } else {
+        send({ id: msg.id, error: { code: -32601, message: 'This request is unavailable in Convoke.' } });
+      }
+      return;
+    }
+    if (!toolsDisabled && !turnFinished) receiveWorkerEvent(msg.method, p, threadId);
+    if (!threadId || p.threadId !== threadId) return;
+    reasoning.codex(msg.method, p);
+    if (activeTurnId && p.turnId === activeTurnId && imageGeneration) {
+      if (msg.method === 'item/started' && p.item?.type === 'imageGeneration' && typeof p.item.id === 'string') {
+        onEvent({ type: 'image_generation_activity', id: p.item.id, status: 'running' });
+      }
+      if (msg.method === 'item/completed') recordGeneratedImage(p.item);
+    }
+    if (msg.method === 'item/started' && p.item?.type === 'agentMessage') {
+      message(p.item.id).phase = p.item.phase;
+    }
+    if (msg.method === 'item/agentMessage/delta' && typeof p.delta === 'string') {
+      const item = message(p.itemId);
+      item.text += p.delta;
+      if (item.phase === 'commentary') onEvent({ type: 'assistant_commentary_delta', sectionId: p.itemId, text: p.delta });
+      else onEvent({ type: 'text_delta', sectionId: p.itemId, text: p.delta });
+    }
+    if (msg.method === 'item/completed' && p.item?.type === 'agentMessage') {
+      const item = message(p.item.id);
+      const text = p.item.text || item.text;
+      item.phase = p.item.phase ?? item.phase;
+      if (item.phase === 'commentary') {
+        if (text !== item.text || questionFromReply(text)) onEvent({ type: 'assistant_commentary', sectionId: p.item.id, text });
+      } else if (text.startsWith(item.text) && text.length > item.text.length) {
+        onEvent({ type: 'text_delta', sectionId: p.item.id, text: text.slice(item.text.length) });
+      }
+      item.text = text;
+    }
+    if (msg.method === 'thread/tokenUsage/updated') {
+      const total = normalizedUsage(p.tokenUsage?.total);
+      if (nativeSession?.id) {
+        // Totals cover the lifetime of a thread. The first update of this
+        // turn gives both the cumulative total and the latest model call.
+        const last = normalizedUsage(p.tokenUsage?.last);
+        priorUsage ??= Object.fromEntries(Object.entries(total).filter(([key]) => key in last)
+          .map(([key, count]) => [key, Math.max(0, count - last[key])]));
+        usage = Object.fromEntries(Object.entries(total).filter(([key]) => key in priorUsage)
+          .map(([key, count]) => [key, Math.max(0, count - priorUsage[key])]));
+      } else usage = total;
+      if (Number.isSafeInteger(p.tokenUsage?.modelContextWindow)) {
+        onEvent({ type: 'context_window', tokens: p.tokenUsage.modelContextWindow });
+      }
+      onEvent({ type: 'usage', usage });
+    }
+    if (msg.method === 'error' && p.willRetry) onEvent({ type: 'status', text: 'Codex is reconnecting.' });
+    if (msg.method === 'model/rerouted') onEvent({ type: 'status', text: `Codex routed this request to ${p.toModel}.` });
+    if (msg.method === 'turn/completed') {
+      turnFinished = true;
+      releaseSteer?.();
+      resolveTurn(p.turn);
+    }
+  }
+  try {
+    if (typeof nativeSession?.id === 'string') claimSession(nativeSession.id);
+    if (nativeSession?.id && nativeSession.adopted && dynamicTools.length) {
+      hostBridge = await openCodexHostBridge({ tools: dynamicTools, signal, execute(name, input, toolSignal) {
+        if (!activeTurnId || turnFinished) throw new Error('This Convoke turn is unavailable.');
+        return executeHostTool(name, input, toolSignal);
+      } });
+    }
+    return await connect(command, { cwd: privateCwd, signal, onMessage, imageGeneration, envOverrides: hostBridge?.envOverrides,
+      onRoutingRetry: () => onEvent({ type: 'status', code: 'codex_workspace_routing_retry',
+        text: 'Reconnecting to your ChatGPT workspace…' }),
+    }, async (call, account, codexHome) => {
+      if (account?.type !== 'chatgpt') throw new Error(loginMessage);
+      imageHome = codexHome;
+      // Config layers merge individual MCP server keys. Override each effective
+      // entry before starting a thread so external user MCP tools cannot run.
+      const { config } = await call('config/read', { cwd: privateCwd, includeLayers: false });
+      const servers = Object.fromEntries(Object.keys(config.mcp_servers || {}).map(key => [key, { enabled: false }]));
+      const hostCommandInstructions = hostCommandAvailable
+        ? ' The built-in Codex sandbox is read-only. Convoke provides a separate host tool, run_command, for file edits and other local commands in the working folder. ' +
+          'Convoke applies its access policy to that tool. If the user asks for file changes, use run_command to apply and verify the authorized changes. ' +
+          'Base any report that a write is blocked on the Convoke approval or host command result.'
+        : '';
+      const common = {
+        cwd: privateCwd, model: model === 'default' ? null : model, modelProvider: 'openai',
+        approvalPolicy: 'never', sandbox: 'read-only', config: {
+          mcp_servers: servers, web_search: 'disabled', features: { image_generation: imageGeneration },
+        },
+        developerInstructions: toolsDisabled ? 'Respond using only the information provided in this request.' :
+          (hostBridge ? `You are continuing a linked Codex conversation in Convoke. Use the ${hostBridge.name} MCP server for this turn’s Convoke tools. ` +
+            `Its workspace tools operate in ${JSON.stringify(cwd)}, even when the native Codex thread has a different working folder. ` :
+            'You are working in Convoke. ') + 'Use list_directory and read_text for files in the linked folder.' +
+          hostCommandInstructions +
+          (dynamicTools.some(tool => tool.name === 'search_web') ? ' Use search_web to find current public sources.' : '') +
+          (options.mcp?.computerInstructions ? ' ' + options.mcp.computerInstructions : '') +
+          ' Return the requested answer directly.'
+      };
+      if (nativeSession && !nativeSession.adopted && !toolsDisabled) common.developerInstructions +=
+        ' During Convoke turns, convoke_tools can list and call the tools currently available in Convoke.' +
+        (mcpTools.some(tool => tool.name === questionToolName) ? ` If ${questionToolName} is missing from the thread’s direct tools, call it through convoke_tools to show clickable choices.` : '') +
+        (hostCommandAvailable ? ' If run_command is missing from the thread’s direct tools, call it through convoke_tools.' : '');
+      if (nativeSession?.instructions) common.developerInstructions += '\n\n' + nativeSession.instructions;
+      const started = nativeSession ? await openNativeThread(call, options, common, dynamicTools, codexHome, claimSession, hostBridge)
+        : await call('thread/start', { ...common, allowProviderModelFallback: false, ephemeral: true, environments: [],
+          selectedCapabilityRoots: [], dynamicTools });
+      if (!nativeSession && started.thread?.ephemeral !== true) throw new Error('Codex did not confirm an ephemeral thread. Update your local CLI.');
+      threadId = started.thread.id;
+      onEvent({ type: 'status', code: 'codex_workspace_connected', text: `Connected to ${started.model || 'Codex'}.` });
+      queuedMessages = [];
+      options.preventSteerRestart?.();
+      const startedTurn = await call('turn/start', { threadId, environments: [], summary: 'auto',
+        ...(nativeSession?.messageId && { clientUserMessageId: nativeSession.messageId }),
+        serviceTierForTurn: options.serviceTier || 'default', ...(reasoningMode && { effort: reasoningMode }),
+        input: turnInput(prompt, options.media ?? []) });
+      const expectedTurnId = startedTurn.turn?.id;
+      activeTurnId = expectedTurnId;
+      if (nativeSession) {
+        if (!expectedTurnId) throw new Error('Codex did not confirm the new turn.');
+        onEvent({ type: 'native_turn_started', sessionId: threadId, turnId: activeTurnId });
+      }
+      const queued = queuedMessages;
+      queuedMessages = undefined;
+      // Dispatch buffered messages like live stdio events. An early tool call may
+      // wait for approval while the user sends more input to the active turn.
+      const replay = Promise.all(queued.map(([msg, send]) => onMessage(msg, send)));
+      if (!turnFinished && expectedTurnId) releaseSteer = options.registerNativeSteer?.(async ({ id, text, images }, deliverySignal) => {
+        if (turnFinished || signal?.aborted || deliverySignal?.aborted) return false;
+        try {
+          const reply = await call('turn/steer', { threadId, expectedTurnId, clientUserMessageId: id,
+            input: turnInput(text, images) });
+          if (reply.turnId !== expectedTurnId) throw new Error('Unexpected Codex steering receipt.');
+          return true;
+        } catch (error) {
+          if (/no active turn|turn.*(?:mismatch|not active)|method not found/i.test(error.message)) return false;
+          throw error;
+        }
+      });
+      await replay;
+      const turn = await completed;
+      if (turn.status !== 'completed') {
+        const error = new Error(turn.error?.message || `Codex turn ${turn.status}.`);
+        error.code = turn.error?.codexErrorInfo;
+        const windows = [rateLimits?.primary, rateLimits?.secondary].filter(row => row?.usedPercent === 100)
+          .map(row => ({ remainingPercent: 0, resetAt: row.resetsAt }));
+        const limit = detectUsageLimit(error, { windows });
+        if (limit) error.usageLimit = limit;
+        throw error;
+      }
+      for (const item of turn.items ?? []) {
+        if (expectedTurnId && turn.id === expectedTurnId) recordGeneratedImage(item);
+        if (item.type !== 'agentMessage') continue;
+        const streamed = message(item.id);
+        streamed.phase = item.phase ?? streamed.phase;
+        streamed.text = item.text ?? streamed.text;
+      }
+      const answer = finalAnswer({ ...turn, items: [...messages.values()] })?.text;
+      const links = [...generatedImages].filter(reference => !hasReference(answer, reference))
+        .map(reference => `![Generated image](${reference})`);
+      const text = [answer, ...links].filter(Boolean).join('\n\n');
+      if (!text?.trim()) throw new Error('Codex finished without an answer.');
+      return { text, usage };
+    });
+  } catch (error) {
+    const writerConflict = claimedSession && /\balready has an active writer\b/i.test(error.message);
+    const failure = error instanceof WorkspaceRoutingTimeout
+      ? new Error(error.message + ' The message was not sent.', { cause: error })
+      : writerConflict
+      ? new Error('This Codex chat has an active writer (another app or Codex session). ' +
+        'A client can keep the chat open in the background while it is idle. Close the chat in Codex, the IDE extension, or the CLI that opened it. ' +
+        'If the message persists, quit that client and retry in Convoke.', { cause: error })
+      : error;
+    if (writerConflict && !activeTurnId) failure.code = 'CODEX_ACTIVE_WRITER_BEFORE_TURN';
+    failure.usage = usage;
+    throw failure;
+  }
+  finally {
+    releaseSteer?.();
+    try { await hostBridge?.close(); }
+    finally { if (claimedSession) activeNativeSessions.delete(claimedSession); }
+  }
+}
+
+module.exports = { discover, run, forkNative, restoreNativeTitles, normalizedUsage, accountUsage, browserSignIn };

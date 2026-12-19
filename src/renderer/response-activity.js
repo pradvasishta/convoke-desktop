@@ -1,0 +1,1018 @@
+'use strict';
+
+window.convokeResponseActivity = (() => {
+  const activityTypes = new Set(['command_activity', 'web_search_activity', 'workspace_file', 'browser_opened',
+    'mcp_tool_activity', 'computer_activity', 'convoke_chat_message']);
+  const chatDeliveryLabels = new Map([
+    ['queued', 'Queued a message to '],
+    ['steering', 'Requested a steer in '],
+    ['steered', 'Steered '],
+    ['manual', 'Message awaiting Send in '],
+    ['unconfirmed', 'Message delivery unconfirmed in '],
+    ['not_delivered', 'Could not steer '],
+  ]);
+  const reasoningTypes = new Set(['reasoning_status', 'reasoning_delta']);
+  const commentaryTypes = new Set(['assistant_commentary', 'assistant_commentary_delta']);
+  const expanded = new Set();
+  const activityOverrides = new Map();
+  let disclosureBodyId = 0;
+  const loadedIcons = new Map();
+  const tokenDisplays = new Map();
+  const integer = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+  const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+
+  function node(tag, classes, text) {
+    const result = document.createElement(tag);
+    if (classes) result.className = classes;
+    if (text != null) result.textContent = text;
+    return result;
+  }
+
+  function icon(name) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const use = document.createElementNS(svg.namespaceURI, 'use');
+    svg.setAttribute('aria-hidden', 'true');
+    use.setAttribute('href', '#i-' + name);
+    svg.append(use);
+    return svg;
+  }
+
+  function relevant(run, agentId, type, allAgents = false) {
+    return (run?.events ?? []).filter(event => type(event.type) && (event.phase !== 'planning' || reasoningTypes.has(event.type)) &&
+      (allAgents || event.agentId === agentId || (agentId == null || agentId === 'lead') && (event.agentId == null || event.agentId === 'lead')));
+  }
+
+  function timelineType(type) {
+    return interruptsReply(type) || reasoningTypes.has(type) || commentaryTypes.has(type) ||
+      ['text_delta', 'provider_call_started', 'provider_call_finished', 'user_question', 'agent_peer_message'].includes(type);
+  }
+
+  function interruptsReply(type) {
+    return type === 'action_approval' || activityTypes.has(type);
+  }
+
+  function signature(run, agentId) {
+    return relevant(run, agentId, type => timelineType(type) || type === 'usage');
+  }
+
+  function statusOf(event, run) {
+    if (event.status !== 'running') return event.status;
+    const final = event.callId && run.events.find(item => item.type === 'provider_call_finished' && item.callId === event.callId);
+    const agent = run.agents?.find(item => item.id === (event.agentId ?? 'lead'));
+    if (final || run.status !== 'running' || ['completed', 'failed', 'cancelled', 'interrupted'].includes(agent?.status)) {
+      return final?.status === 'failed' || agent?.status === 'failed' ? 'failed' : 'canceled';
+    }
+    return 'running';
+  }
+
+  function disclosure({ key, label, glyph, body, onOpen }) {
+    const details = node('details', 'response-activity-row');
+    details.open = expanded.has(key);
+    const summary = node('summary', 'response-activity-toggle');
+    const text = node('span', 'response-activity-label', label);
+    const arrow = icon('chevron-right');
+    arrow.classList.add('response-activity-caret');
+    if (glyph) summary.append(icon(glyph));
+    summary.append(text, arrow);
+    details.append(summary);
+    let populated = false;
+    function populate() {
+      if (populated) return;
+      populated = true;
+      details.append(typeof body === 'function' ? body() : body);
+    }
+    if (typeof body !== 'function' || details.open) populate();
+    details.addEventListener('toggle', () => {
+      if (!details.isConnected) return;
+      if (details.open) {
+        expanded.add(key);
+        populate();
+        onOpen?.();
+      } else expanded.delete(key);
+    });
+    return { details, text };
+  }
+
+  function statusLine(state, exitCode, failure) {
+    const states = {
+      running: ['refresh', 'Running'], succeeded: ['check', 'Success'], failed: ['close', 'Failed'],
+      canceled: ['stop', 'Interrupted'],
+    };
+    const [symbol, label] = states[state] ?? states.canceled;
+    const line = node('div', 'response-activity-status');
+    line.dataset.state = state;
+    line.append(icon(symbol), node('span', '', label));
+    if (Number.isInteger(exitCode) && exitCode !== 0) line.append(node('span', 'response-activity-exit', 'Exit code ' + exitCode));
+    if (!failure) return line;
+    const result = node('div', 'response-activity-result');
+    result.append(line, node('pre', 'response-activity-error', failure));
+    return result;
+  }
+
+  function commandRow(run, key, event, nested = false) {
+    const state = statusOf(event, run);
+    const base = nested ? 'Command' : state === 'running' ? 'Running a command' : 'Ran a command';
+    const command = typeof event.command === 'string' ? event.command : '';
+    const glyph = /^\s*(?:git|gh)\s/i.test(command) ? 'branch' : 'terminal';
+    const body = node('div', 'response-activity-body');
+    if (command) body.append(node('pre', 'response-command', command));
+    body.append(statusLine(state, event.exitCode, event.error));
+    if (event.lastLine && event.lastLine !== event.error) {
+      const output = node('div', 'response-command-result');
+      output.append(node('div', 'response-command-output-label', 'Output'), node('pre', 'response-command-output', event.lastLine));
+      body.append(output);
+    }
+    if (!nested) return disclosure({ key, label: base, glyph, body }).details;
+    const { details, text } = disclosure({ key, label: command.trim().split(/\r?\n/, 1)[0] || base, glyph, body });
+    if (command) text.title = command;
+    return details;
+  }
+
+  function screenshotRow(key, event, label) {
+    const body = node('div', 'response-activity-body');
+    const notice = node('p', '', 'Loading screenshot…');
+    notice.setAttribute('role', 'status');
+    body.append(notice);
+    let loading = false;
+    async function show() {
+      if (loading) return;
+      loading = true;
+      const source = await window.convoke?.activityScreenshot?.({ id: event.screenshotId }).catch(() => null);
+      if (!body.isConnected) return;
+      if (!source) {
+        notice.textContent = 'This screenshot is no longer available.';
+        return;
+      }
+      const preview = node('button', 'response-screenshot-preview');
+      preview.type = 'button';
+      preview.setAttribute('aria-label', 'Open screenshot at full size');
+      preview.setAttribute('aria-haspopup', 'dialog');
+      const image = node('img', '');
+      image.alt = 'Desktop screenshot sent to the model';
+      image.src = source;
+      preview.append(image);
+      preview.addEventListener('click', () => window.convokeImageViewer.open({
+        groups: [{ images: [{ src: source, name: 'Desktop screenshot' }] }], trigger: preview,
+      }));
+      body.replaceChildren(preview);
+    }
+    return disclosure({ key, label, glyph: 'computer', body, onOpen: show }).details;
+  }
+
+  function asSource(entry) {
+    try {
+      const url = new URL(entry.url);
+      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null;
+      return { ...entry, url: url.href, hostname: url.hostname };
+    } catch { return null; }
+  }
+
+  function sourceIcon(target, host) {
+    if (!window.convoke?.siteIcon) return;
+    if (!loadedIcons.has(host)) {
+      if (loadedIcons.size >= 150) loadedIcons.delete(loadedIcons.keys().next().value);
+      loadedIcons.set(host, window.convoke.siteIcon({ hostname: host }).catch(() => null));
+    }
+    void loadedIcons.get(host).then(data => {
+      if (!data || !target.isConnected || target.firstElementChild) return;
+      const image = node('img', '');
+      image.alt = '';
+      const fallback = target.textContent;
+      image.addEventListener('error', () => { target.textContent = fallback; }, { once: true });
+      image.src = data;
+      target.replaceChildren(image);
+    });
+  }
+
+  function searchRow(run, key, event, openSource, label) {
+    const state = statusOf(event, run);
+    const body = node('div', 'response-activity-body');
+    const requests = [];
+    if (event.query) body.append(node('p', 'response-search-query', event.query));
+    const list = node('ul', 'response-source-list');
+    for (const source of (event.sources ?? []).map(asSource).filter(Boolean)) {
+      const item = node('li');
+      const link = node('a', 'response-source');
+      link.href = source.url;
+      link.rel = 'noreferrer';
+      const logo = node('span', 'response-source-logo', source.hostname.replace(/^www\./, '').slice(0, 1).toUpperCase());
+      logo.setAttribute('aria-hidden', 'true');
+      const text = node('span', 'response-source-text');
+      text.append(node('span', 'response-source-title', source.title || source.hostname), node('span', 'response-source-url', source.url));
+      link.append(logo, text);
+      if (openSource) link.addEventListener('click', event => { event.preventDefault(); openSource(source.url); });
+      item.append(link);
+      list.append(item);
+      requests.push([logo, source.hostname]);
+    }
+    if (list.childElementCount) body.append(list);
+    else if (state === 'succeeded') body.append(node('p', '', 'No sources returned.'));
+    if (state !== 'succeeded') body.append(statusLine(state, null, state === 'failed' ? event.text : undefined));
+    return disclosure({ key, label: label || (state === 'running' ? 'Searching the web' : 'Searched the web'), glyph: 'globe', body,
+      onOpen: () => { for (const [logo, host] of requests) sourceIcon(logo, host); },
+    }).details;
+  }
+
+  const fileVerbs = {
+    created: ['Created', 'file-plus'], edited: ['Edited', 'pencil'], deleted: ['Deleted', 'trash'],
+      renamed: ['Renamed', 'fork'], read: ['Read', 'file'],
+  };
+
+  function observedFile(file) {
+    return file && Object.hasOwn(fileVerbs, file.action) && typeof file.path === 'string' && file.path.length > 0;
+  }
+
+  function fileName(path) {
+    return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
+  }
+
+  function fileDiff(file) {
+    const lines = file.patch.replace(/\r\n/g, '\n').split('\n');
+    const firstHunk = lines.findIndex(line => line.startsWith('@@ '));
+    if (firstHunk === -1) return null;
+    if (lines.at(-1) === '') lines.pop();
+    const hunkLines = lines.slice(firstHunk);
+    if (!hunkLines.some(line => line.startsWith('+') || line.startsWith('-'))) return null;
+    const pre = node('pre', 'response-file-diff');
+    pre.tabIndex = 0;
+    pre.setAttribute('aria-label', 'Diff for ' + file.path);
+    const code = node('code');
+    for (const line of hunkLines) {
+      const type = { '+': 'added', '-': 'removed', '@': 'hunk', '\\': 'hunk' }[line[0]];
+      code.append(node('span', type ? 'response-diff-' + type : '', line), '\n');
+    }
+    pre.append(code);
+    return pre;
+  }
+
+  function fileRows(key, files) {
+    const groups = new Map();
+    for (const file of files) {
+      if (!observedFile(file)) continue;
+      const kind = file.kind === 'directory' ? 'directory' : 'file';
+      const group = file.action + '/' + kind;
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(file);
+    }
+    return [...groups].map(([group, entries]) => {
+      const [action, kind] = group.split('/');
+      const [verb, fileGlyph] = fileVerbs[action];
+      const glyph = kind === 'directory' ? (action === 'created' ? 'folder-plus' : 'folder') : fileGlyph;
+      const noun = kind === 'directory' ? 'folder' : 'file';
+      const names = entries.length > 1 ? `${integer.format(entries.length)} ${noun}s` : fileName(entries[0].path);
+      const body = node('div', 'response-activity-body');
+      const list = node('ul', 'response-file-list');
+      const previews = [];
+      for (const file of entries) {
+        const path = file.from ? `${file.from} → ${file.path}` : file.path;
+        const item = node('li', 'response-file-list-item');
+        item.append(icon(glyph), node('span', '', path));
+        if (kind === 'file' && (typeof file.patch === 'string' && file.patch || file.truncated === true)) previews.push([item, file]);
+        list.append(item);
+      }
+      function showPreviews() {
+        for (const [item, file] of previews) {
+          const diff = typeof file.patch === 'string' ? fileDiff(file) : null;
+          if (diff) item.append(diff);
+          if (file.truncated === true) {
+            item.append(node('p', 'response-diff-truncated', diff ? 'Diff preview truncated' : 'Diff preview limit reached'));
+          }
+        }
+        previews.length = 0;
+      }
+      body.append(list);
+      const { details } = disclosure({ key: key + '/' + group, label: `${verb} ${names}`,
+        glyph, body, onOpen: showPreviews });
+      details.classList.add('response-activity-group');
+      if (details.open) showPreviews();
+      return details;
+    });
+  }
+
+  function recordFileChanges(changed, files) {
+    for (const [order, file] of files.entries()) {
+      if (!observedFile(file) || file.kind === 'directory' || file.action === 'read') continue;
+      const change = changed.get(file.path) ?? { path: file.path, added: 0, removed: 0, counted: true, patches: [] };
+      if (file.action === 'renamed' && file.from !== file.path) {
+        const earlier = changed.get(file.from);
+        change.from = earlier?.from || file.from;
+        if (earlier) {
+          change.added += earlier.added;
+          change.removed += earlier.removed;
+          change.counted &&= earlier.counted;
+          change.truncated ||= earlier.truncated;
+          change.patches.push(...earlier.patches);
+          change.patches.sort((a, b) => a.order - b.order);
+          changed.delete(file.from);
+        }
+      }
+      if (Number.isSafeInteger(file.added) && file.added >= 0 && Number.isSafeInteger(file.removed) && file.removed >= 0) {
+        change.added += file.added;
+        change.removed += file.removed;
+        change.counted &&= Number.isSafeInteger(change.added + change.removed);
+      } else change.counted = false;
+      if (file.truncated === true) change.truncated = true;
+      change.patches.push({ patch: file.patch, truncated: file.truncated === true, order });
+      changed.set(file.path, change);
+    }
+  }
+
+  function fileCounts(added, removed) {
+    const counts = node('span', 'response-file-counts');
+    counts.title = `${integer.format(added)} lines added, ${integer.format(removed)} lines removed`;
+    counts.append(node('span', 'response-file-count-added', '+' + integer.format(added)),
+      node('span', 'response-file-count-removed', '-' + integer.format(removed)));
+    return counts;
+  }
+
+  function fileSummary(key, run, agentId, allAgentChanges) {
+    const commands = new Map();
+    for (const [index, event] of relevant(run, agentId, type => type === 'command_activity', allAgentChanges).entries()) {
+      const id = JSON.stringify([event.agentId ?? 'lead', event.callId ?? event.phase, event.commandId ?? index]);
+      commands.set(id, event);
+    }
+    const changed = new Map();
+    recordFileChanges(changed, [...commands.values()].flatMap(event => Array.isArray(event.files) ? event.files : []));
+    if (!changed.size) return null;
+    const churn = file => file.counted ? file.added + file.removed : -1;
+    const files = [...changed.values()].sort((a, b) => churn(b) - churn(a) || a.path.localeCompare(b.path));
+    const openChanges = selectedPath => window.convokeTurnChanges?.open({ key, files, selectedPath });
+    const footer = node('section', 'response-file-summary');
+    footer.setAttribute('aria-label', 'Changed files');
+    const header = node('div', 'response-file-summary-header');
+    const mark = node('span', 'response-file-summary-mark');
+    mark.append(icon('file'));
+    const overview = node('div', 'response-file-summary-overview');
+    overview.append(node('p', 'response-file-summary-heading', changed.size === 1 ? '1 file changed' : `${integer.format(changed.size)} files changed`));
+    const known = files.filter(file => file.counted);
+    if (known.length) {
+      const totals = fileCounts(known.reduce((sum, file) => sum + file.added, 0), known.reduce((sum, file) => sum + file.removed, 0));
+      if (known.length !== files.length) totals.title += ' across files with recorded counts';
+      overview.append(totals);
+    }
+    const view = node('button', 'outline-button response-file-summary-view', 'View changes');
+    view.type = 'button';
+    view.addEventListener('click', () => openChanges());
+    header.append(mark, overview, view);
+    footer.append(header);
+    function list(entries) {
+      const items = node('ul', 'response-file-summary-list');
+      for (const file of entries) {
+        const item = node('li', 'response-file-summary-item');
+        const row = node('button', 'response-file-summary-row');
+        row.type = 'button';
+        row.title = file.from ? `${file.from} → ${file.path}` : file.path;
+        row.addEventListener('click', () => openChanges(file.path));
+        const basename = fileName(file.path);
+        const display = node('span', 'response-file-summary-path');
+        display.append(node('span', 'response-file-summary-directory', file.path.slice(0, -basename.length)),
+          node('span', 'response-file-summary-name', basename));
+        row.append(display);
+        if (file.counted) {
+          row.append(fileCounts(file.added, file.removed));
+        } else row.append(node('span', 'response-file-counts response-file-counts-unknown', 'Counts unavailable'));
+        item.append(row);
+        items.append(item);
+      }
+      return items;
+    }
+    footer.append(list(files.slice(0, 3)));
+    if (files.length > 3) {
+      const more = list(files.slice(3));
+      const count = files.length - 3;
+      const toggle = activityToggle({ key: key + '/changed-files', label: `Show ${integer.format(count)} more ${count === 1 ? 'file' : 'files'}`,
+        expandedLabel: 'Show fewer files',
+        live: false, defaultOpen: false, body: more });
+      toggle.classList.add('response-file-summary-more');
+      footer.append(more, toggle);
+    }
+    return footer;
+  }
+
+  function timestamp(value) {
+    const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+
+  function workLabel(elapsed, live = false) {
+    if (elapsed == null) return 'Activity';
+    return (live ? 'Working for ' : 'Worked for ') + durationLabel(elapsed);
+  }
+
+  function durationLabel(elapsed) {
+    const seconds = Math.floor(elapsed / 1000);
+    if (!seconds) return '<1s';
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor(seconds / 60) % 60;
+    return (hours ? hours + 'h ' : '') + (hours || minutes ? minutes + 'm ' : '') + seconds % 60 + 's';
+  }
+
+  function correctCommentary(section, text) {
+    const previous = section.text;
+    let start = 0;
+    while (start < previous.length && previous[start] === text[start]) start++;
+    let previousEnd = previous.length;
+    let nextEnd = text.length;
+    while (previousEnd > start && nextEnd > start && previous[previousEnd - 1] === text[nextEnd - 1]) {
+      previousEnd--;
+      nextEnd--;
+    }
+    // Preserve the unchanged portions before and after actions between commentary fragments.
+    let replacement = text.slice(start, nextEnd);
+    let offset = 0;
+    for (const row of section.rows) {
+      const end = offset + row.text.length;
+      if (end >= start && offset <= previousEnd) {
+        row.text = row.text.slice(0, Math.max(0, start - offset)) + replacement + row.text.slice(previousEnd - offset);
+        replacement = '';
+      }
+      offset = end;
+    }
+    section.text = text;
+  }
+
+  function timelineEntries(run, agentId, steers) {
+    if (!steers.length) return relevant(run, agentId, timelineType);
+    const isReceipt = type => type === 'user_steer_pending' || type === 'user_steered';
+    const entries = relevant(run, agentId, type => timelineType(type) || isReceipt(type));
+    const receipts = new Map();
+    const anchors = new Map();
+    for (const event of entries) {
+      if (event.type === 'user_steered') receipts.set(event.messageId, event);
+      if (event.type === 'user_steer_pending' || event.type === 'user_steered' && event.questionId) anchors.set(event.messageId, event);
+    }
+    const located = new Map();
+    const notes = [];
+    for (const message of steers) {
+      const receipt = receipts.get(message.id);
+      const at = message.createdAt ?? receipt?.at;
+      const note = { type: 'user_steered', message, at, time: timestamp(at) ?? Infinity };
+      const anchor = anchors.get(message.id) ?? (receipt?.at && at === receipt.at ? receipt : null);
+      if (anchor) located.set(anchor, note);
+      else notes.push(note);
+    }
+    notes.sort((left, right) => left.time - right.time);
+    const merged = [];
+    let next = 0;
+    for (const event of entries) {
+      const time = timestamp(event.at);
+      while (next < notes.length && notes[next].time < time) merged.push(notes[next++]);
+      const note = located.get(event);
+      if (note) merged.push(note);
+      else if (!isReceipt(event.type)) merged.push(event);
+    }
+    return merged.concat(notes.slice(next));
+  }
+
+  function timeline(run, agentId, steers = []) {
+    const rows = [];
+    const actions = new Map();
+    const reasoning = new Map();
+    const commentary = new Map();
+    const entries = timelineEntries(run, agentId, steers);
+    let currentCall;
+    let legacyReasoning;
+    let activeReasoning;
+    let replyInterrupted = false;
+    function finishReasoning(section, at) {
+      if (!section || section.finished) return;
+      section.finished = true;
+      const endedAt = timestamp(at);
+      if (section.startedAt !== undefined && endedAt >= section.startedAt) section.elapsed = endedAt - section.startedAt;
+    }
+    for (const [index, event] of entries.entries()) {
+      const call = event.callId ?? currentCall ?? event.phase ?? '';
+      const previous = rows.at(-1);
+      if (interruptsReply(event.type)) replyInterrupted = true;
+      if (reasoningTypes.has(event.type)) {
+        const id = event.sectionId == null ? legacyReasoning : JSON.stringify([call, event.sectionId]);
+        let section = reasoning.get(id);
+        if (event.status === 'completed') {
+          finishReasoning(section, event.at);
+          if (section === activeReasoning) activeReasoning = null;
+          if (id === legacyReasoning) legacyReasoning = null;
+          continue;
+        }
+        if (!section) {
+          finishReasoning(activeReasoning, event.at);
+          section = { id: id ?? 'legacy/' + index, startedAt: timestamp(event.at), finished: false, hasText: false };
+          activeReasoning = section;
+          reasoning.set(id ?? 'legacy/' + index, section);
+          legacyReasoning = event.sectionId == null ? id ?? 'legacy/' + index : null;
+        }
+        const row = previous?.section === section ? previous : {
+          key: 'reasoning/' + index, type: 'reasoning', section, text: '', provider: event.provider, phase: event.phase,
+        };
+        if (row !== previous) rows.push(row);
+        if (event.type === 'reasoning_delta') {
+          row.text += event.text ?? '';
+          section.hasText ||= Boolean(row.text.trim());
+        } else if (event.text) row.status = event.text;
+        continue;
+      }
+      if (event.type === 'agent_peer_message') {
+        if (agentId && agentId !== 'lead' && (event.direction === 'sent' || event.direction === 'received') &&
+            typeof event.text === 'string' && event.text.trim()) {
+          rows.push({ key: 'peer/' + (event.id ?? index), type: 'peer', event });
+        }
+        continue;
+      }
+      finishReasoning(activeReasoning, event.at);
+      if (activeReasoning && event.type === 'user_steered') reasoning.delete(activeReasoning.id);
+      activeReasoning = null;
+      legacyReasoning = null;
+      if (event.type === 'provider_call_started') {
+        currentCall = event.callId ?? 'legacy-call/' + index;
+      } else if (event.type === 'provider_call_finished') {
+        if (event.callId === currentCall || event.callId == null) currentCall = null;
+      } else if (event.type === 'user_steered') {
+        rows.push({ key: 'steer/' + event.message.id, type: 'steer', message: event.message });
+      } else if (event.type === 'user_question' && event.question?.prompt) {
+        rows.push({ key: 'question/' + event.question.id, type: 'question', question: event.question });
+      } else if (event.type === 'text_delta' && event.text) {
+        if (!replyInterrupted && previous?.type === 'reply' && previous.call === call && previous.sectionId === event.sectionId) {
+          previous.text += event.text;
+        } else {
+          rows.push({ key: 'reply/' + index, type: 'reply', call, sectionId: event.sectionId, text: event.text });
+        }
+        replyInterrupted = false;
+      } else if (commentaryTypes.has(event.type) && event.text) {
+        const id = JSON.stringify([call, event.sectionId ?? index]);
+        if (!commentary.has(id)) commentary.set(id, { text: '', rows: [] });
+        const section = commentary.get(id);
+        let delta = event.text;
+        if (event.type === 'assistant_commentary') {
+          if (!event.text.startsWith(section.text)) {
+            correctCommentary(section, event.text);
+            continue;
+          }
+          delta = event.text.slice(section.text.length);
+        }
+        if (!delta) continue;
+        const row = previous === section.rows.at(-1) && previous ? previous : { key: 'commentary/' + index, type: 'commentary', text: '' };
+        if (row !== previous) {
+          rows.push(row);
+          section.rows.push(row);
+        }
+        row.text += delta;
+        section.text += delta;
+      } else if (event.type === 'workspace_file' && event.path) {
+        rows.push({ key: 'read/' + index, type: 'read', file: { action: 'read', path: event.path, kind: event.kind } });
+      } else if (activityTypes.has(event.type) && event.type !== 'workspace_file' &&
+          (event.type !== 'browser_opened' || event.url) && (event.type !== 'computer_activity' || event.title)) {
+        const eventId = event.commandId ?? event.searchId ?? event.activityId ?? event.id ??
+          (event.type === 'convoke_chat_message' ? event.messageId : undefined) ?? index;
+        const id = event.type + '/' + JSON.stringify([call, eventId]);
+        const row = actions.get(id);
+        if (row) row.event = { ...row.event, ...event };
+        else {
+          const next = { key: id, type: event.type, event };
+          actions.set(id, next);
+          rows.push(next);
+        }
+      }
+    }
+    if (run?.status !== 'running') finishReasoning(activeReasoning, run?.finishedAt);
+    const visibleRows = rows.filter(row => row.type === 'reasoning' ? row.text.trim() || !row.section.hasText :
+      row.type !== 'commentary' && row.type !== 'reply' || row.text.trim());
+    const worker = agentId != null && agentId !== 'lead';
+    const firstCall = entries.find(event => event.type === 'provider_call_started');
+    const lastCall = entries.findLast(event => event.type === 'provider_call_finished');
+    const finalEvent = entries.at(-1);
+    const startedAt = (worker ? timestamp(firstCall?.at) : timestamp(run?.createdAt)) ??
+      timestamp(firstCall?.at ?? entries[0]?.at) ?? timestamp(run?.createdAt);
+    const endedAt = (worker ? timestamp(lastCall?.at) : timestamp(run?.finishedAt)) ??
+      timestamp(finalEvent?.updatedAt ?? finalEvent?.at) ?? timestamp(run?.finishedAt);
+    const elapsed = startedAt !== undefined && endedAt !== undefined && endedAt >= startedAt ? endedAt - startedAt : null;
+    return { rows: visibleRows, elapsed };
+  }
+
+  function completedAnswer(run, agentId, text) {
+    if (!text?.includes('\n\n')) return text;
+    const provider = run?.agents?.find(agent => agent.id === agentId)?.provider ?? run?.model?.provider;
+    if (provider !== 'codex' && provider !== 'ollama') return text;
+    // Older adapters saved a blank-line join of replies from before and after tools.
+    // Only separate them if the recorded stream exactly reconstructs that saved text.
+    const segments = [];
+    let split = true;
+    for (const event of relevant(run, agentId, type => type === 'text_delta' || interruptsReply(type))) {
+      if (event.type !== 'text_delta') {
+        split = true;
+      } else if (event.text) {
+        if (event.sectionId != null) return text;
+        if (split) segments.push(event.text);
+        else segments[segments.length - 1] += event.text;
+        split = false;
+      }
+    }
+    const replies = segments.map(segment => segment.trim()).filter(Boolean);
+    return replies.length > 1 && replies.join('\n\n') === text.trim() ? replies.at(-1) : text;
+  }
+
+  function reconcileLiveReply(rows, text) {
+    let remainder = text ?? '';
+    if (!remainder.trim()) return '';
+    for (const row of rows) {
+      if (row.type !== 'reply') continue;
+      if (row === rows.at(-1)) {
+        row.text = remainder;
+        return '';
+      }
+      const streamed = row.text.trim();
+      const canonical = remainder.trimStart();
+      if (canonical.startsWith(streamed)) remainder = canonical.slice(streamed.length);
+      else row.type = 'commentary';
+    }
+    return remainder;
+  }
+
+  function archiveRows(rows, text) {
+    let remaining = text?.trim() || '';
+    const lastReply = rows.findLast(row => row.type === 'reply');
+    return rows.filter(row => {
+      if (row.type !== 'reply') return true;
+      const streamed = row.text.trim();
+      if (remaining.startsWith(streamed)) {
+        remaining = remaining.slice(streamed.length).trimStart();
+        return false;
+      }
+      // A terminal stream is the answer even if the provider revised it when saving.
+      if (row === lastReply && (row === rows.at(-1) || remaining && streamed.startsWith(remaining))) return false;
+      row.type = 'commentary';
+      return true;
+    });
+  }
+
+  function activityToggle({ key, label, expandedLabel = label, live, defaultOpen, body }) {
+    const toggle = node('button', 'response-activity-toggle response-activity-button');
+    toggle.type = 'button';
+    body.id = 'response-activity-body-' + ++disclosureBodyId;
+    toggle.setAttribute('aria-controls', body.id);
+    const arrow = icon('chevron-right');
+    arrow.classList.add('response-activity-caret');
+    const text = node('span', 'response-activity-label');
+    toggle.append(text, arrow);
+
+    const override = activityOverrides.get(key);
+    if (override && override.live !== live) activityOverrides.delete(key);
+    function setExpanded(open) {
+      body.hidden = !open;
+      toggle.setAttribute('aria-expanded', String(open));
+      text.textContent = open ? expandedLabel : label;
+    }
+    setExpanded(activityOverrides.get(key)?.open ?? defaultOpen);
+    toggle.addEventListener('click', () => {
+      const open = body.hidden;
+      if (open === defaultOpen) activityOverrides.delete(key);
+      else activityOverrides.set(key, { live, open });
+      setExpanded(open);
+    });
+    return toggle;
+  }
+
+  function readableReasoning(value) {
+    const text = value?.trim();
+    return text && !/^[*_\x60\s]*(?:thinking|reasoning)[.*_\x60…\s]*$/i.test(text) ? text : '';
+  }
+
+  function claudeProgress(rows) {
+    const updates = new Map();
+    const sections = new Set();
+    const maxLength = 320;
+    let sawAction = false;
+    for (const row of rows) {
+      if (row.type === 'commentary') {
+        // Native commentary takes priority when it already introduces the work.
+        if (!sawAction) updates.clear();
+        break;
+      }
+      if (['reply', 'steer', 'question', 'peer'].includes(row.type)) break;
+      if (row.type !== 'reasoning') {
+        sawAction = true;
+        continue;
+      }
+      if (updates.size >= 2 || row.provider !== 'claude' || row.phase === 'planning' ||
+          row.phase === 'review' || sections.has(row.section)) continue;
+      const text = readableReasoning(row.text);
+      if (!/\p{L}/u.test(text)) continue;
+      const paragraph = text.split(/\r?\n[ \t]*\r?\n/, 1)[0];
+      const prefix = paragraph.slice(0, maxLength + 1);
+      const lastSpace = prefix.search(/\s+\S*$/u);
+      const excerpt = prefix.length <= maxLength ? paragraph :
+        prefix.slice(0, lastSpace > maxLength / 2 ? lastSpace : maxLength).replace(/[\uD800-\uDBFF]$/u, '').trimEnd();
+      updates.set(row, excerpt + (excerpt.length < text.length ? '…' : ''));
+      sections.add(row.section);
+    }
+    return updates;
+  }
+
+  function reasoningRow(key, row, live, formatMarkup) {
+    const { finished, elapsed } = row.section;
+    const thinking = live && !finished;
+    const text = readableReasoning(row.text) || readableReasoning(row.status);
+    const completedLabel = elapsed >= 1000 ? 'Thought for ' + durationLabel(elapsed) : 'Thought';
+    if (!text) {
+      const label = node('p', 'response-thinking-label', thinking ? 'Thinking' : completedLabel);
+      if (thinking) {
+        label.dataset.active = '';
+        label.setAttribute('role', 'status');
+      }
+      return label;
+    }
+    const { details } = disclosure({ key, label: thinking ? 'Thinking' : completedLabel, glyph: 'brain', body: formatMarkup(text) });
+    details.classList.add('response-reasoning');
+    if (thinking) details.dataset.thinking = 'true';
+    return details;
+  }
+
+  function activityGroup(key, label, glyph, children) {
+    function body() {
+      const branch = node('div', 'response-activity-branch');
+      branch.append(...children());
+      return branch;
+    }
+    const { details } = disclosure({ key, label, glyph, body });
+    details.classList.add('response-activity-group');
+    return details;
+  }
+
+  function toolRow(run, rowKey, event, { openSource, makeChatLink }) {
+    if (event.type === 'web_search_activity') return searchRow(run, rowKey, event, openSource);
+    if (event.type === 'browser_opened') {
+      return searchRow(run, rowKey, { status: 'succeeded', sources: [{ url: event.url }] }, openSource, 'Opened a website');
+    }
+    const body = node('div', 'response-activity-body');
+    if (event.type === 'convoke_chat_message') {
+      const destination = event.conversationTitle || 'another chat';
+      const label = (chatDeliveryLabels.get(event.status) ?? 'Sent a message to ') + destination;
+      const link = makeChatLink?.({ id: event.conversationId, agentId: event.recipientAgentId, messageId: event.messageId },
+        'Open chat', 'Open ' + destination);
+      body.append(link ?? node('p', '', 'Chat unavailable'));
+      const { details, text } = disclosure({ key: rowKey, label, glyph: 'chat', body });
+      text.title = label;
+      return details;
+    }
+    const status = statusOf(event, run);
+    if (event.type === 'mcp_tool_activity') {
+      if (event.server) body.append(node('p', '', event.server));
+      body.append(statusLine(status, null, event.error));
+      const label = event.listing ? 'Checked MCP tools' : (status === 'running' ? 'Using ' : 'Used ') + (event.tool || 'an MCP tool');
+      return disclosure({ key: rowKey, label, glyph: 'plug', body }).details;
+    }
+    const detail = event.displayName || event.app;
+    const label = detail ? event.title + ' · ' + detail : event.title;
+    if (event.screenshotId) return screenshotRow(rowKey, event, label);
+    if (status) body.append(statusLine(status, null, event.error));
+    if (event.verifiedPosition) {
+      const { x, y } = event.verifiedPosition;
+      if (Number.isFinite(x) && Number.isFinite(y)) body.append(node('p', '', 'Pointer at ' + x + ', ' + y));
+    }
+    if (body.childElementCount) return disclosure({ key: rowKey, label, glyph: 'computer', body }).details;
+    const row = node('div', 'response-activity-row');
+    const entry = node('span', 'response-activity-toggle');
+    entry.append(icon('computer'), node('span', 'response-activity-label', label));
+    row.append(entry);
+    return row;
+  }
+
+  const toolGroups = {
+    web_search_activity: ['Searched the web', 'globe'],
+    browser_opened: ['Opened websites', 'globe'],
+    mcp_tool_activity: ['Used MCP tools', 'plug'],
+    computer_activity: ['Used the computer', 'computer'],
+    convoke_chat_message: ['Cross-chat messages', 'chat'],
+  };
+
+  function drawActivityRows(box, rows, { run, key, live, formatMarkup, openSource, makeChatLink }) {
+    let offset = 0;
+    while (offset < rows.length) {
+      const row = rows[offset];
+      const rowKey = key + '/' + row.key;
+      const type = row.type;
+      let boundary = offset + 1;
+      if (type === 'reasoning') {
+        box.append(reasoningRow(rowKey, row, live, formatMarkup));
+      } else {
+        while (rows[boundary]?.type === type) boundary++;
+        const events = rows.slice(offset, boundary);
+        if (type === 'read') {
+          const files = new Map(events.map(item => [item.file.path, item.file]));
+          box.append(...fileRows(rowKey, [...files.values()]));
+        } else if (type === 'command_activity') {
+          if (events.length === 1) box.append(commandRow(run, rowKey, row.event));
+          else {
+            const running = events.some(item => statusOf(item.event, run) === 'running');
+            const commands = () => events.map(item => commandRow(run, key + '/' + item.key, item.event, true));
+            box.append(activityGroup(rowKey + '/commands', running ? 'Running commands' : 'Ran commands', 'terminal', commands));
+          }
+          const files = events.flatMap(item => Array.isArray(item.event.files) ? item.event.files : []);
+          box.append(...fileRows(rowKey, files));
+        } else if (events.length === 1) {
+          box.append(toolRow(run, rowKey, row.event, { openSource, makeChatLink }));
+        } else {
+          const [label, glyph] = toolGroups[type];
+          const children = () => events.map(item => toolRow(run, key + '/' + item.key, item.event, { openSource, makeChatLink }));
+          box.append(activityGroup(rowKey + '/tools', label, glyph, children));
+        }
+      }
+      offset = boundary;
+    }
+  }
+
+  function peerMessage({ direction, peerLabel, text }) {
+    const row = node('div', 'response-peer-message');
+    const heading = node('p', 'response-peer-message-heading');
+    const label = (direction === 'sent' ? 'Message to ' : 'Message from ') + (peerLabel || 'another agent');
+    heading.append(icon('chat'), node('span', '', label));
+    row.append(heading, node('p', 'response-peer-message-text', text));
+    return row;
+  }
+
+  function drawRows(box, rows, options) {
+    const { key, live, formatMarkup, reveal, makeChatLink, makeSteerMessage = window.convokeMessageActions?.user } = options;
+    // Reconciliation can consume a streamed reply completely, leaving no
+    // visible text to divide the surrounding activity.
+    const visible = rows.filter(row => {
+      if (row.type === 'question') return !live;
+      return row.type !== 'reply' && row.type !== 'commentary' || row.text.trim();
+    });
+    const currentThinking = live && visible.findLast(row => row.type === 'reasoning' && !row.section.finished);
+    const progress = live && claudeProgress(visible);
+    let start = 0;
+    let after = 'start';
+    function flushActivity(end) {
+      if (start === end) return;
+      const batch = visible.slice(start, end);
+      if (!live) {
+        drawActivityRows(box, batch, options);
+        return;
+      }
+      function body() {
+        const branch = node('div', 'response-activity-branch');
+        drawActivityRows(branch, batch, options);
+        return branch;
+      }
+      const thinking = currentThinking && batch.includes(currentThinking);
+      const { details, text } = disclosure({ key: key + '/activity-after/' + after,
+        label: thinking ? 'Thinking' : 'Activity', glyph: thinking ? 'brain' : 'chart', body });
+      details.classList.add('response-activity-batch');
+      if (thinking) {
+        text.classList.add('response-thinking-label');
+        text.dataset.active = '';
+        text.setAttribute('role', 'status');
+      }
+      box.append(details);
+    }
+    for (const [index, row] of visible.entries()) {
+      if (row.type === 'steer' || row.type === 'question' || row.type === 'peer') {
+        flushActivity(index);
+        if (row.type === 'steer') {
+          const message = makeSteerMessage?.({ message: row.message, key: key + '/' + row.key, makeChatLink });
+          if (message) {
+            message.classList.add('response-steer-message');
+            box.append(message);
+          }
+        } else if (row.type === 'peer') {
+          box.append(peerMessage(row.event));
+        } else {
+          box.append(node('p', 'response-question-prompt', row.question.prompt));
+        }
+        start = index + 1;
+        after = row.key;
+        continue;
+      }
+      const excerpt = progress && progress.get(row);
+      if (excerpt) {
+        flushActivity(index + 1);
+        const markup = reveal(row.key, formatMarkup(excerpt));
+        markup.classList.add('response-commentary', 'response-reasoning-preview');
+        box.append(markup);
+        start = index + 1;
+        after = row.key;
+        continue;
+      }
+      if (row.type !== 'reply' && row.type !== 'commentary') continue;
+      flushActivity(index);
+      const markup = reveal(row.key, options.formatAnswer(row.text));
+      if (row.type === 'commentary') markup.classList.add('response-commentary');
+      box.append(markup);
+      start = index + 1;
+      after = row.key;
+    }
+    flushActivity(visible.length);
+  }
+
+  function finalText(rows, text) {
+    return text?.trim() ? text : rows.findLast(row => row.type === 'reply')?.text ?? '';
+  }
+
+  function render({ run, agentId, key, live, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup, formatAnswer = formatMarkup,
+    allAgentChanges = false }) {
+    const box = node('div', 'response-activities');
+    const leadingSteers = [];
+    const reveal = window.convokeStreamingText.forTurn(key, live);
+    let answer = text;
+    if (live || !text?.trim()) {
+      const { rows } = timeline(run, agentId, steers);
+      if (live) {
+        answer = reconcileLiveReply(rows, text);
+        drawRows(box, rows, { run, key, live, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal });
+        // Keep the response heading next to the assistant's first visible activity.
+        while (box.firstElementChild?.classList.contains('response-steer-message')) {
+          leadingSteers.push(box.firstElementChild);
+          box.firstElementChild.remove();
+        }
+      } else answer = finalText(rows, text);
+    }
+    if (answer?.trim()) box.append(reveal('remainder', formatAnswer(answer)));
+    const files = !live && fileSummary(key, run, agentId, allAgentChanges);
+    if (files) box.append(files);
+    return { activity: box.childElementCount ? box : null, leadingSteers };
+  }
+
+  function historyInfo({ run, agentId, text, steers }) {
+    const { rows, elapsed } = timeline(run, agentId, steers);
+    return { hasWork: archiveRows(rows, finalText(rows, text)).length > 0, elapsed };
+  }
+
+  function history({ run, agentId, key, text, steers, openSource, makeChatLink, makeSteerMessage, formatMarkup, formatAnswer = formatMarkup }) {
+    const { rows, elapsed } = timeline(run, agentId, steers);
+    const work = archiveRows(rows, finalText(rows, text));
+    if (!work.length) return { body: null, elapsed };
+    const body = node('div', 'response-activities');
+    drawRows(body, work, { run, key, live: false, formatMarkup, formatAnswer, openSource, makeChatLink, makeSteerMessage, reveal: (_key, markup) => markup });
+    return { body, elapsed };
+  }
+
+  function count(value) { return Number.isFinite(value) && value >= 0 ? value : null; }
+
+  function reported(usage) {
+    if (!usage) return null;
+    const input = count(usage.inputTokens), output = count(usage.outputTokens);
+    const exact = count(usage.totalTokens);
+    if (exact != null) return { value: exact, partial: false };
+    if (input == null && output == null) return null;
+    return { value: (input ?? 0) + (output ?? 0), partial: input == null || output == null };
+  }
+
+  function tokens(run, agentId, text, live) {
+    if (!run) return null;
+    const calls = new Map();
+    for (const event of relevant(run, agentId, type => ['usage', 'provider_call_started', 'provider_call_finished'].includes(type))) {
+      const id = event.callId || 'legacy';
+      const previous = calls.get(id);
+      if (event.type === 'provider_call_started' && previous) continue;
+      if (event.type === 'provider_call_finished' || !previous?.finished) {
+        calls.set(id, { usage: reported(event.usage) ? event.usage : previous?.usage, finished: event.type === 'provider_call_finished' });
+      }
+    }
+    let total = 0;
+    let hasReported = false;
+    let approximate = false;
+    let unfinished = false;
+    let outputSoFar = 0;
+    for (const { usage, finished } of calls.values()) {
+      const part = reported(usage);
+      if (!finished) unfinished = true;
+      if (!part) { approximate = true; continue; }
+      hasReported = true;
+      total += part.value;
+      approximate ||= part.partial || !finished;
+      outputSoFar += count(usage.outputTokens) ?? 0;
+    }
+    if (!hasReported && !live && !calls.size) {
+      const fallback = reported(run.agents?.find(agent => agent.id === agentId)?.usage ?? (!agentId ? run.usage : null));
+      if (fallback) return { value: fallback.value, approximate: fallback.partial };
+    }
+    if (live && (unfinished || !calls.size) && text) {
+      const estimate = Math.ceil(text.length / 4);
+      if (estimate > outputSoFar) {
+        total += estimate - outputSoFar;
+        approximate = true;
+      }
+    }
+    return hasReported || total ? { value: total, approximate } : null;
+  }
+
+  function metadata({ run, agentId, text, key, live }) {
+    const tokenTotal = tokens(run, agentId, text, live);
+    if (!tokenTotal) return null;
+    const line = node('span', 'response-metadata');
+    if (live) line.dataset.live = '';
+    const { value, approximate } = tokenTotal;
+    const formatted = (value >= 10000 ? compact : integer).format(value);
+    const previous = tokenDisplays.get(key);
+    const count = node('span', 'message-token-count', (approximate ? '~' : '') + formatted + ' tokens');
+    const explanation = (approximate ? 'Approximate or partial usage · ' : 'Reported usage · ') + integer.format(value) + ' tokens';
+    count.title = explanation;
+    count.setAttribute('aria-label', explanation);
+    if (previous && previous.value < value && previous.formatted !== formatted) count.dataset.increased = '';
+    tokenDisplays.delete(key);
+    tokenDisplays.set(key, { value, formatted });
+    if (tokenDisplays.size > 800) tokenDisplays.delete(tokenDisplays.keys().next().value);
+    line.append(count);
+    return line;
+  }
+
+  return { render, signature, metadata, historyInfo, history, workLabel, completedAnswer };
+})();

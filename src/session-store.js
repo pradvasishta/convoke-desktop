@@ -1,0 +1,286 @@
+const fs = require('node:fs');
+const { isDeepStrictEqual } = require('node:util');
+const path = require('node:path');
+
+const FILE_VERSION = 1;
+const CHECKPOINT_CHUNK_LENGTH = 512 * 1024;
+
+// Workspace updates mutate objects and arrays in place. Copy the containers in
+// one turn, sharing immutable strings (including command output and attachments).
+function checkpointSnapshot(state, clone = true) {
+  const split = new WeakSet();
+  let length = 0;
+  function copy(value, key) {
+    if (typeof value?.toJSON === 'function') value = value.toJSON(String(key));
+    if (value === null || typeof value !== 'object') {
+      length += typeof value === 'string' ? value.length + 2 : 8;
+      return typeof value === 'function' ? undefined : value;
+    }
+    if (value instanceof Number || value instanceof Boolean || value instanceof String) return copy(value.valueOf(), key);
+    const start = length;
+    let record;
+    if (Array.isArray(value)) {
+      if (clone) record = value.map((entry, index) => copy(entry, index));
+      else {
+        record = value;
+        value.forEach(copy);
+      }
+      length += record.length;
+    } else {
+      record = clone ? { ...value } : value;
+      for (const field of Object.keys(record)) {
+        length += field.length + 4;
+        const entry = record[field];
+        if (entry != null && (typeof entry === 'object' || typeof entry === 'function')) {
+          const child = copy(entry, field);
+          if (clone) record[field] = child;
+        }
+        else length += typeof entry === 'string' ? entry.length + 2 : 8;
+      }
+    }
+    // Most subtrees fit in a single native stringify call.
+    if (length - start >= CHECKPOINT_CHUNK_LENGTH) split.add(record);
+    return record;
+  }
+  return { state: copy(state, ''), split };
+}
+
+function* jsonParts(value, split) {
+  if (typeof value === 'string' && value.length > CHECKPOINT_CHUNK_LENGTH) {
+    yield '"';
+    for (let start = 0; start < value.length;) {
+      let end = Math.min(start + CHECKPOINT_CHUNK_LENGTH, value.length);
+      const last = value.charCodeAt(end - 1);
+      if (end < value.length && last >= 0xd800 && last <= 0xdbff) end--;
+      yield JSON.stringify(value.slice(start, end)).slice(1, -1);
+      start = end;
+    }
+    yield '"';
+  } else if (!split.has(value)) {
+    yield JSON.stringify(value) ?? 'null';
+  } else if (Array.isArray(value)) {
+    yield '[';
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) yield ',';
+      yield* jsonParts(value[i], split);
+    }
+    yield ']';
+  } else {
+    yield '{';
+    let separator = '';
+    for (const key of Object.keys(value)) {
+      const entry = value[key];
+      if (entry === undefined || typeof entry === 'function' || typeof entry === 'symbol') continue;
+      yield separator;
+      yield* jsonParts(key, split);
+      yield ':';
+      yield* jsonParts(entry, split);
+      separator = ',';
+    }
+    yield '}';
+  }
+}
+
+function* checkpointChunks({ state, split }) {
+  let chunk = '';
+  for (const part of jsonParts(state, split)) {
+    chunk += part;
+    if (chunk.length >= CHECKPOINT_CHUNK_LENGTH) {
+      yield chunk;
+      chunk = '';
+    }
+  }
+  if (chunk) yield chunk;
+}
+
+function parseSessionState(contents, stateFile) {
+  let state;
+  try {
+    state = JSON.parse(contents);
+  } catch (error) {
+    throw new Error('Convoke could not read its session file at ' + stateFile + '.', { cause: error });
+  }
+  if (state?.version !== FILE_VERSION || !Array.isArray(state.projects) || !Array.isArray(state.conversations)) {
+    throw new Error('Convoke cannot open this version of the session file at ' + stateFile + '.');
+  }
+  return state;
+}
+
+// In memory, record() shares each event with its per-agent timeline. JSON
+// cannot encode those references, and a fork also repeats its source strings.
+// Rebuild only exact matches. The temporary string pool dies after loading.
+function restoreHistory(chat, strings) {
+  function pool(record) {
+    for (const key of Object.keys(record)) {
+      const value = record[key];
+      if (typeof value === 'string' && value.length >= 64) {
+        const match = strings.get(value);
+        if (match !== undefined) record[key] = match;
+        else strings.set(value, value);
+      } else if (value && typeof value === 'object') pool(value);
+    }
+  }
+  for (const lane of [chat, ...(chat.agentChats ?? [])]) {
+    for (const run of lane.runs ?? []) {
+      if (!run.events?.length || !run.agents?.length) continue;
+      const byAgent = new Map(run.agents.map(agent => [agent.id, { agent, index: 0 }]));
+      for (const event of run.events) {
+        const cursor = byAgent.get(event.agentId);
+        if (cursor && isDeepStrictEqual(cursor.agent.events?.[cursor.index], event)) {
+          cursor.agent.events[cursor.index++] = event;
+        }
+      }
+    }
+  }
+  pool(chat);
+}
+
+// Consume a workspace one conversation at a time. Leave a null for each
+// extracted object so JSON.parse still checks commas, brackets and metadata.
+// The decoder handles split UTF-8 sequences, including inside escaped strings.
+async function readSession(stateFile) {
+  const strings = new Map();
+  const chats = [];
+  let metadata = '', entry = '', depth = 0, quoted = false, escaped = false;
+  let inChats = false, inEntry = false, found = false;
+  const input = fs.createReadStream(stateFile, { encoding: 'utf8', highWaterMark: CHECKPOINT_CHUNK_LENGTH });
+  try {
+    for await (const chunk of input) {
+      let start = 0;
+      for (let i = 0; i < chunk.length; i++) {
+        const c = chunk[i];
+        if (quoted) {
+          if (escaped) escaped = false;
+          else if (c === '\\') escaped = true;
+          else if (c === '"') quoted = false;
+        } else if (c === '"') quoted = true;
+        else if (c === '[' || c === '{') {
+          if (depth === 1 && c === '[' && !found) {
+            metadata += chunk.slice(start, i);
+            start = i;
+            if (/"conversations"\s*:\s*$/.test(metadata)) inChats = found = true;
+          } else if (inChats && depth === 2 && c === '{') {
+            metadata += chunk.slice(start, i) + 'null';
+            start = i;
+            inEntry = true;
+          }
+          depth++;
+        } else if (c === ']' || c === '}') {
+          depth--;
+          if (inEntry && depth === 2) {
+            const chat = JSON.parse(entry + chunk.slice(start, i + 1));
+            restoreHistory(chat, strings);
+            chats.push(chat);
+            start = i + 1;
+            entry = '';
+            inEntry = false;
+          }
+          if (depth === 1) inChats = false;
+        }
+      }
+      if (inEntry) entry += chunk.slice(start);
+      else metadata += chunk.slice(start);
+    }
+    if (inEntry) throw new SyntaxError('Incomplete conversation');
+    const state = parseSessionState(metadata, stateFile);
+    if (found) {
+      if (chats.length !== state.conversations.length || state.conversations.some(item => item !== null)) {
+        throw new SyntaxError('Invalid conversation list');
+      }
+      state.conversations = chats;
+    }
+    return state;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new Error('Convoke could not read its session file at ' + stateFile + '.', { cause: error });
+  }
+}
+
+function createSessionStore(dataDir) {
+  const stateFile = path.join(dataDir, 'sessions.json');
+  const checkpointFile = stateFile + '.checkpoint';
+  let commitRevision = 0;
+  let queuedCheckpoint;
+  let checkpointWrite;
+  let checkpointAbort;
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  function emptyState() {
+    return { version: FILE_VERSION, projects: [], conversations: [], activeConversationId: null };
+  }
+
+  function load() {
+    try {
+      return parseSessionState(fs.readFileSync(stateFile, 'utf8'), stateFile);
+    } catch (error) {
+      if (error.code === 'ENOENT') return emptyState();
+      throw error;
+    }
+  }
+
+  async function loadAsync() {
+    try {
+      return await readSession(stateFile);
+    } catch (error) {
+      if (error.code === 'ENOENT') return emptyState();
+      throw error;
+    }
+  }
+
+  function save(state) {
+    const pendingFile = stateFile + '.pending';
+    // The synchronous path cannot be mutated mid-write. Use the same
+    // bounded encoder without retaining another tree or a workspace-sized string.
+    const fd = fs.openSync(pendingFile, 'w');
+    try {
+      for (const chunk of checkpointChunks(checkpointSnapshot(state, false))) {
+        fs.writeFileSync(fd, chunk, 'utf8');
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(pendingFile, stateFile);
+    commitRevision += 1;
+    queuedCheckpoint = undefined;
+    checkpointAbort?.abort();
+  }
+
+  async function writeCheckpoints() {
+    try {
+      while (queuedCheckpoint) {
+        const state = queuedCheckpoint;
+        queuedCheckpoint = undefined;
+        const startedAt = commitRevision;
+        checkpointAbort = new AbortController();
+        const { signal } = checkpointAbort;
+        try {
+          const snapshot = checkpointSnapshot(state);
+          await fs.promises.writeFile(checkpointFile, checkpointChunks(snapshot), { encoding: 'utf8', flush: true, signal });
+        } catch (error) {
+          if (!signal.aborted || error.name !== 'AbortError') throw error;
+        }
+        // Keep the revision check and promotion together so a synchronous save cannot slip between them.
+        if (startedAt === commitRevision) fs.renameSync(checkpointFile, stateFile);
+        else await fs.promises.rm(checkpointFile, { force: true });
+      }
+    } catch (error) {
+      await fs.promises.rm(checkpointFile, { force: true }).catch(() => {});
+      throw error;
+    } finally {
+      checkpointAbort = undefined;
+      checkpointWrite = undefined;
+      queuedCheckpoint = undefined;
+    }
+  }
+
+  function saveCheckpoint(state) {
+    queuedCheckpoint = state;
+    checkpointWrite ??= Promise.resolve().then(writeCheckpoints);
+    return checkpointWrite;
+  }
+
+  return { load, loadAsync, save, saveCheckpoint };
+}
+
+module.exports = { createSessionStore, parseSessionState };

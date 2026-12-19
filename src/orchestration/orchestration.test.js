@@ -1,0 +1,1007 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createOrchestrator } = require('./index');
+const { workerLaunchToolName, withWorkerLaunchTool } = require('../providers/worker-launch-tool');
+const { questionToolName, withUserQuestionTool } = require('../user-question');
+
+const lead = { provider: 'one', model: 'large' };
+const other = { provider: 'two', model: 'small' };
+const worker = { ...other, id: 'editor', label: 'Editor', instructions: 'Review the wording.' };
+const catalog = [
+  { id: 'one', installed: true, authenticated: true, models: [{ id: 'large', label: 'Large' }] },
+  { id: 'two', installed: true, authenticated: true, models: [{ id: 'small', label: 'Small' }] },
+];
+
+function setup(respond, list = async () => catalog, openBrowser) {
+  const events = [];
+  const calls = [];
+  const orchestrator = createOrchestrator({ openBrowser, providers: {
+    list,
+    async run(input) {
+      calls.push(input);
+      return respond(input, calls.length);
+    },
+  } });
+  const run = options => orchestrator.run({
+    lead, text: 'Assess this draft.', cwd: 'D:/sample', onEvent: event => events.push(event), ...options,
+  });
+  const snapshots = () => events.filter(event => event.type === 'agent_upsert').map(event => event.agent);
+  return { calls, events, snapshots, run };
+}
+
+test('an active lead can launch and track a Claude worker after a steer', { timeout: 5000 }, async () => {
+  const opus = { id: 'claude', installed: true, authenticated: true, models: [
+    { id: 'opus', label: 'Opus 5.5', resolvedModel: 'claude-opus-5-5' },
+  ] };
+  const leadStarted = Promise.withResolvers();
+  const retryRequested = Promise.withResolvers();
+  const workerStarted = Promise.withResolvers();
+  const workerFinish = Promise.withResolvers();
+  const steers = new Map();
+  let refreshes = 0;
+  let worktreeId;
+  const { run, calls, snapshots, events } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      assert.equal(input.provider, 'claude');
+      assert.equal(input.model, 'opus');
+      assert.equal(input.launchWorker, undefined);
+      assert.equal(input.sessionInfo.desktopAllowed, false);
+      assert.equal(input.cwd, 'D:/sample/worker');
+      workerStarted.resolve(input.sessionInfo.agentId);
+      await workerFinish.promise;
+      return { text: 'The visual review is complete.', usage: { totalTokens: 14 } };
+    }
+    assert.match(input.nativeSession.instructions, /launch_convoke_worker/);
+    input.registerNativeSteer(({ text }) => { retryRequested.resolve(text); return true; });
+    leadStarted.resolve();
+    assert.equal(await retryRequested.promise, 'Ask a worker to use Opus 5.5 for the visuals.');
+    const assignment = { label: 'Visual review', provider: 'claude', instructions: 'Review the visual direction.' };
+    await assert.rejects(input.launchWorker({ ...assignment, model: 'opus-5.5' }), /Sign in/);
+    const report = await input.launchWorker({ ...assignment, model: 'claude-opus-5-5' });
+    assert.equal(report.id, worktreeId);
+    assert.equal(report.status, 'completed');
+    assert.equal(report.text, 'The visual review is complete.');
+    return { text: 'Opus finished the visual review.', usage: { totalTokens: 9 } };
+  });
+  const completed = run({ autoDelegate: true, nativeSession: { id: 'fixture-native', history: [] },
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); },
+    refreshWorkerCatalog: async () => [...catalog, ++refreshes === 1 ? { ...opus, authenticated: false } : opus],
+    withWorkerWorktree(worker, launch) { worktreeId = worker.id; return launch({ cwd: 'D:/sample/worker' }); },
+  });
+  try {
+    await leadStarted.promise;
+    assert.equal(await steers.get('lead')({ id: 'retry', text: 'Ask a worker to use Opus 5.5 for the visuals.' }), true);
+    const id = await workerStarted.promise;
+    const entries = snapshots().filter(agent => agent.id === id);
+    assert.deepEqual(entries.map(agent => agent.status), ['queued', 'running', 'running']);
+    assert.ok(entries.every(agent => agent.provider === 'claude' && agent.model === 'opus'));
+    assert.ok(events.some(event => event.type === 'agent_assignment' && event.agentId === id));
+  } finally { workerFinish.resolve(); }
+  const result = await completed;
+  assert.equal(refreshes, 2);
+  assert.equal(calls.length, 2);
+  assert.equal(result.usage.totalTokens, 23);
+  assert.equal(snapshots().findLast(agent => agent.id === worktreeId).status, 'completed');
+});
+
+test('lead follow-ups can start independent work and another worker before roster synthesis', { timeout: 5000 }, async () => {
+  const editorReady = Promise.withResolvers(), finishEditor = Promise.withResolvers();
+  const helperReady = Promise.withResolvers(), finishHelper = Promise.withResolvers();
+  const updateSeen = Promise.withResolvers();
+  const steers = new Map();
+  const { run, calls, events } = setup(async input => {
+    const { agentId, phase } = input.sessionInfo;
+    if (phase === 'worker') {
+      if (agentId === worker.id) {
+        editorReady.resolve();
+        await finishEditor.promise;
+        return { text: 'Wording checked.' };
+      }
+      helperReady.resolve();
+      await finishHelper.promise;
+      assert.equal(input.signal.aborted, false);
+      return { text: 'Figures checked.' };
+    }
+    if (phase === 'coordination') {
+      assert.match(input.prompt, /Review the wording/);
+      assert.equal(input.nativeSession, undefined);
+      assert.equal(input.sessionInfo.desktopAllowed, false);
+      if (!input.prompt.includes('Identify the sections.')) {
+        assert.match(input.prompt, /Ask another worker to check the figures/);
+        const receipt = await input.launchWorker({ ...other, label: 'Figures', instructions: 'Check the figures.' });
+        assert.equal(receipt.status, 'running');
+        return { text: 'Assigned the figures.' };
+      }
+      assert.match(input.prompt, /Assigned the figures/);
+      assert.equal(input.launchWorker, undefined);
+      assert.equal(await input.approveAction({ kind: 'command', title: 'List sections' }), true);
+      updateSeen.resolve();
+      return { text: 'There are four sections.' };
+    }
+    assert.equal(phase, 'synthesis');
+    for (const finding of ['Wording checked.', 'Figures checked.', 'There are four sections.']) {
+      assert.ok(input.nativeSession.instructions.includes(finding));
+    }
+    return { text: 'Both checks finished across four sections.' };
+  });
+  const completed = run({ workers: [worker], autoDelegate: false, accessMode: 'ask', desktopAllowed: true,
+    nativeSession: { id: 'existing', history: [] }, requestAction({ agent }) { return agent.id === 'lead'; },
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
+  try {
+    await editorReady.promise;
+    assert.equal(await steers.get('lead')({ text: 'Ask another worker to check the figures.' }), true);
+    await helperReady.promise;
+    assert.equal(await steers.get('lead')({ text: 'Identify the sections.' }), true);
+    await updateSeen.promise;
+    assert.ok(!calls.some(input => input.sessionInfo.phase === 'synthesis'));
+    assert.ok(calls.filter(input => input.sessionInfo.phase === 'worker').every(input => !input.signal.aborted));
+  } finally { finishEditor.resolve(); finishHelper.resolve(); }
+  assert.equal((await completed).text, 'Both checks finished across four sections.');
+  assert.deepEqual(calls.map(input => input.sessionInfo.phase), ['worker', 'coordination', 'worker', 'coordination', 'synthesis']);
+  assert.equal(events.filter(event => event.agent?.id === 'lead' && event.agent.status === 'completed').length, 1);
+});
+
+test('while a native lead awaits a worker tool, follow-ups go to the same turn without replaying its actions', { timeout: 5000 }, async () => {
+  const workerReady = Promise.withResolvers(), finishWorker = Promise.withResolvers();
+  const acting = Promise.withResolvers(), finishAction = Promise.withResolvers();
+  const steers = new Map();
+  const { run, calls, events } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      workerReady.resolve();
+      await finishWorker.promise;
+      assert.equal(input.signal.aborted, false);
+      return { text: 'Worker result.' };
+    }
+    if (input.sessionInfo.phase === 'coordination') {
+      assert.equal(input.nativeSession, undefined);
+      assert.match(input.prompt, /agent coordination/);
+      assert.match(input.prompt, /Progress from research/);
+      assert.match(input.prompt, /Check the outline/);
+      input.onEvent({ type: 'native_session', sessionId: 'unrelated' });
+      input.onEvent({ type: 'text_delta', text: 'Outline checked.' });
+      acting.resolve();
+      await finishAction.promise;
+      return { text: 'Outline checked.' };
+    }
+    assert.equal(input.nativeSession.id, 'original-session');
+    input.registerNativeSteer(() => assert.fail('The waiting lead cannot act on a native steer yet.'));
+    input.preventSteerRestart();
+    const tool = withWorkerLaunchTool(undefined, input.launchWorker, input.signal);
+    const report = JSON.parse(await tool.execute(workerLaunchToolName, { ...other, label: 'Reviewer', instructions: 'Review section A.' }));
+    assert.equal(report.status, 'completed');
+    assert.equal(report.text, 'Worker result.');
+    assert.deepEqual(report.leadFollowUps, [{ directions: [
+      { source: 'agent coordination', text: 'Progress from research.' }, 'Check the outline.',
+    ], progress: 'Outline checked.' }]);
+    return { text: 'Combined answer.' };
+  });
+  const completed = run({ autoDelegate: true, priorWorkers: [worker], nativeSession: { id: 'original-session', history: [] },
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
+  try {
+    await workerReady.promise;
+    const accept = steers.get('lead');
+    assert.deepEqual(await Promise.all([accept({ text: 'Progress from research.', fromConvokeAgent: true }),
+      accept({ text: 'Check the outline.' })]), [true, true]);
+    await acting.promise;
+    finishWorker.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(!events.some(event => event.agent?.id === 'lead' && event.agent.status === 'completed'));
+  } finally { finishWorker.resolve(); finishAction.resolve(); }
+  assert.equal((await completed).text, 'Combined answer.');
+  assert.deepEqual(calls.map(input => input.sessionInfo.phase), ['direct', 'worker', 'coordination']);
+  assert.ok(events.some(event => event.event?.type === 'assistant_commentary_delta' && event.event.text === 'Outline checked.'));
+  assert.ok(!events.some(event => event.type === 'text_delta' || event.event?.sessionId === 'unrelated'));
+});
+
+test('a running lead can launch every requested worker through the tracked tool', async () => {
+  const assignments = Array.from({ length: 14 }, (_, index) => ({ ...other, label: `Worker ${index + 1}`,
+    instructions: `Review section ${index + 1}.` }));
+  const { run, snapshots } = setup(async ({ sessionInfo, launchWorker, signal }) => {
+    if (sessionInfo.phase === 'worker') return { text: 'Review finished.' };
+    if (sessionInfo.phase === 'planning') return { text: JSON.stringify({ agents: [] }) };
+    const workerTool = withWorkerLaunchTool(undefined, launchWorker, signal);
+    const reports = await Promise.all(assignments.map(async assignment =>
+      JSON.parse(await workerTool.execute(workerLaunchToolName, assignment))));
+    assert.deepEqual(reports.map(report => [report.label, report.status]),
+      assignments.map(assignment => [assignment.label, 'completed']));
+    assert.equal(new Set(reports.map(report => report.id)).size, assignments.length);
+    return { text: 'All workers finished.' };
+  });
+  assert.equal((await run({ autoDelegate: true, text: 'Ask 14 workers to review the draft.' })).text, 'All workers finished.');
+  const completed = snapshots().filter(agent => agent.role === 'worker' && agent.status === 'completed');
+  assert.deepEqual(completed.map(agent => agent.label), assignments.map(assignment => assignment.label));
+});
+
+test('stopping a worker tool call cancels its tracked agent without stopping the lead', { timeout: 5000 }, async () => {
+  const started = Promise.withResolvers();
+  const cancel = new AbortController();
+  const { run, snapshots } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') {
+      started.resolve();
+      return new Promise((resolve, reject) => input.signal.addEventListener('abort', () => reject(input.signal.reason), { once: true }));
+    }
+    if (input.sessionInfo.phase === 'planning') return { text: JSON.stringify({ agents: [] }) };
+    const pending = input.launchWorker({ label: 'Helper', provider: 'two', model: 'small', instructions: 'Check the title.' }, cancel.signal);
+    await started.promise;
+    cancel.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    return { text: 'The worker was stopped.' };
+  });
+  assert.equal((await run({ autoDelegate: true, text: 'Ask one worker to check the title.' })).text, 'The worker was stopped.');
+  assert.equal(snapshots().findLast(agent => agent.role === 'worker').status, 'cancelled');
+  assert.equal(snapshots().findLast(agent => agent.role === 'lead').status, 'completed');
+});
+
+test('lead and worker chat sends bind the actual agent and review context and cannot restart after sending', async () => {
+  const senders = [];
+  const steers = new Map();
+  const message = { conversationId: 'design', message: 'Please check the draft.' };
+  const chatMessaging = {
+    async send({ agent, conversationId, message: body, signal, review }) {
+      assert.deepEqual({ conversationId, message: body }, message);
+      assert.equal(signal.aborted, false);
+      assert.equal(typeof agent.model, 'string');
+      senders.push(agent.id);
+      const verdict = await review({ id: 'approve-' + agent.id, title: 'Send message' }, 'Review this message.', signal);
+      assert.equal(verdict.decision, 'allow');
+      assert.equal(await steers.get(agent.id)({ text: 'Use the new title.' }), false);
+      return { conversationId, messageId: 'm1', status: 'queued' };
+    },
+  };
+  const { run, snapshots } = setup(async input => {
+    switch (input.sessionInfo.phase) {
+      case 'planning':
+        assert.equal(input.chatMessaging, undefined);
+        return { text: '{"workers":[]}' };
+      case 'review':
+        assert.equal(input.chatMessaging, undefined);
+        assert.doesNotMatch(input.prompt, /send_convoke_chat_message/);
+        return { text: '{"decision":"allow","reason":"User requested coordination."}' };
+      default:
+        assert.match(input.prompt, /find_convoke_chats/);
+        const receipt = await input.chatMessaging.send({ ...message, agent: 'spoofed' });
+        assert.equal(receipt.status, 'queued');
+        return { text: 'Contacted the design chat.' };
+    }
+  });
+  await run({ automaticPlanning: true, workers: [worker], chatMessaging,
+    registerSteer(id, handler) { steers.set(id, handler); return () => steers.delete(id); } });
+  assert.deepEqual(senders, ['editor', 'lead']);
+  const reviews = snapshots().filter(agent => agent.role === 'reviewer' && agent.status === 'completed');
+  assert.deepEqual(reviews.map(agent => agent.requestingAgentId), senders);
+});
+
+test('relayed turns identify the sender and preserve chat instructions on fresh and linked sessions', async () => {
+  const inputs = [];
+  const orchestrator = createOrchestrator({
+    getInstructions(request) { assert.equal(request, ''); return 'Follow the local style guide.'; },
+    providers: { list: async () => catalog, run(input) { inputs.push(input); return { text: 'The draft is ready.' }; } },
+  });
+  for (const nativeSession of [undefined, { id: 'fixture', history: [] }]) {
+    await orchestrator.run({ lead, text: 'Is the draft ready?', nativeSession, chatMessaging: {}, chatMessage: { senderLabel: 'Design lead' } });
+    const input = inputs.at(-1);
+    assert.equal(input.chatMessaging, undefined);
+    const directions = input.nativeSession?.instructions || input.prompt;
+    assert.match(directions, /Design lead/);
+    assert.match(directions, /coordination context/);
+    assert.match(directions, /Follow the local style guide/);
+    assert.doesNotMatch(directions, /Current user request|find_convoke_chats/);
+    if (nativeSession) assert.equal(input.prompt, 'Is the draft ready?');
+    else assert.match(input.prompt, /Relayed chat message\nIs the draft ready\?/);
+  }
+  const { run, calls } = setup(() => ({ text: 'Done.' }));
+  await run({ collaboration: true, chatMessaging: {} });
+  assert.equal(calls[0].chatMessaging, undefined);
+});
+
+test('direct turns use the selected model once and stream the lead response', async () => {
+  const { calls, events, snapshots, run } = setup(({ onEvent }) => {
+    onEvent({ type: 'text_delta', sectionId: 'answer', text: 'The draft reads well.' });
+    onEvent({ type: 'status', text: 'Review finished' });
+    return { usage: { inputTokens: 11, outputTokens: 5, cachedInputTokens: 0, totalTokens: 16 } };
+  });
+  const result = await run({ history: [{ role: 'user', text: 'Draft from prior turn' }] });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].provider, 'one');
+  assert.equal(calls[0].model, 'large');
+  assert.equal(calls[0].cwd, 'D:/sample');
+  assert.match(calls[0].prompt, /Draft from prior turn/);
+  assert.match(calls[0].prompt, /Assess this draft/);
+  assert.match(calls[0].prompt, /one self-contained final response/);
+  assert.equal(result.text, 'The draft reads well.');
+  assert.equal(result.usage.totalTokens, 16);
+  assert.equal(result.usage.cachedInputTokens, 0);
+  assert.deepEqual(snapshots().map(agent => agent.status), ['running', 'completed']);
+  assert.equal(snapshots()[1].text, result.text);
+  assert.deepEqual(events.find(event => event.type === 'text_delta'), { type: 'text_delta', agentId: 'lead', text: result.text, sectionId: 'answer' });
+  const start = events.find(event => event.event?.type === 'provider_call_started').event;
+  assert.equal(start.phase, 'direct');
+  assert.equal(events.find(event => event.event?.type === 'status').event.callId, start.callId);
+  const finish = events.find(event => event.event?.type === 'provider_call_finished').event;
+  assert.equal(finish.callId, start.callId);
+  assert.deepEqual(finish.usage, result.usage);
+});
+
+test('Full Access without an approval handler allows local desktop tools and localhost browser replies', async () => {
+  const url = 'http://localhost:4321/preview';
+  const opened = [];
+  const { run, events } = setup(async input => {
+    if (input.toolsDisabled) {
+      assert.equal(input.accessMode, 'ask');
+      assert.equal(input.approveAction, undefined);
+      assert.equal(input.sessionInfo.desktopAllowed, false);
+    } else {
+      const approved = await input.approveAction({ kind: 'desktop_view', title: 'View display', details: 'A screenshot.', requireUser: true });
+      assert.equal(approved, input.accessMode === 'full');
+    }
+    return { text: `[[CONVOKE_OPEN_BROWSER]] ${url}\nPreview is ready.` };
+  }, undefined, async options => opened.push(options.url));
+  const options = { text: 'Show the preview and what is on my screen.', desktopAllowed: true };
+  let accessMode = 'full';
+  const getAccessPolicy = () => ({ accessMode });
+  assert.equal((await run({ ...options, getAccessPolicy })).text, 'Preview is ready.');
+  assert.deepEqual(opened, [url]);
+  assert.ok(events.some(event => event.type === 'browser_opened' && event.url === url));
+
+  accessMode = 'ask';
+  assert.match((await run({ ...options, getAccessPolicy })).text, /Opening the website was declined/);
+  assert.deepEqual(opened, [url]);
+
+  accessMode = 'full';
+  assert.equal((await run({ ...options, getAccessPolicy, collaboration: true })).text, 'Preview is ready.');
+  assert.deepEqual(opened, [url]);
+});
+
+test('asking a question closes the provider call and keeps its partial reply and usage', async () => {
+  const parent = new AbortController();
+  const release = Promise.withResolvers();
+  const stopping = Promise.withResolvers();
+  const question = { question: 'Which draft should I use?', options: ['First draft', 'Second draft'], recommended: 1 };
+  const { calls, events, run } = setup(async ({ requestQuestion, signal, onEvent }) => {
+    const tools = withUserQuestionTool(null, requestQuestion, signal);
+    onEvent({ type: 'text_delta', text: 'I reviewed both drafts.' });
+    onEvent({ type: 'usage', usage: { totalTokens: 43 } });
+    try {
+      await tools.execute(questionToolName, question);
+      assert.fail('The tool must end its provider call.');
+    } finally {
+      stopping.resolve(signal.aborted);
+      await release.promise;
+      onEvent({ type: 'text_delta', text: 'Late provider text.' });
+    }
+  });
+  let finished = false;
+  const resultPromise = run({ signal: parent.signal, requestQuestion: request => ({ ...request, id: 'question-one' }) })
+    .finally(() => { finished = true; });
+  try {
+    assert.equal(await stopping.promise, true);
+    assert.equal(parent.signal.aborted, false);
+    assert.equal(finished, false);
+  } finally { release.resolve(); }
+  const result = await resultPromise;
+  assert.equal(calls.length, 1);
+  assert.equal(result.text, 'I reviewed both drafts.\n\nWhich draft should I use?');
+  assert.equal(result.requiresInput, true);
+  assert.equal(result.question.id, 'question-one');
+  assert.deepEqual(result.usage, { totalTokens: 43 });
+  assert.equal(events.find(event => event.event?.type === 'provider_call_finished').event.status, 'completed');
+});
+
+test('a nonblocking question appears immediately and remains attached to the final progress report', { timeout: 5000 }, async () => {
+  const asked = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const question = 'Which draft should I publish?';
+  let pending;
+  const { calls, run } = setup(async ({ requestQuestion, signal, onEvent }) => {
+    const tools = withUserQuestionTool(null, requestQuestion, signal);
+    const status = JSON.parse(await tools.execute(questionToolName, { question, options: ['First', 'Second'], blocking: false }));
+    assert.equal(status.status, 'question_pending');
+    onEvent({ type: 'text_delta', text: 'Comparing drafts.' });
+    asked.resolve();
+    await finish.promise;
+    assert.equal(signal.aborted, false);
+    return { text: 'Compared both drafts.\n\n' + question, usage: { totalTokens: 19 } };
+  });
+  const completed = run({ requestQuestion(request) { return pending = { ...request, id: 'draft-question' }; },
+    getPendingQuestion: () => pending });
+  await asked.promise;
+  assert.equal(pending.blocking, false);
+  assert.equal(pending.prompt, question);
+  finish.resolve();
+  const result = await completed;
+  assert.equal(result.text, 'Compared both drafts.\n\n' + question);
+  assert.equal(result.requiresInput, true);
+  assert.equal(result.pendingQuestion, true);
+  assert.equal(result.question, pending);
+  assert.equal(result.usage.totalTokens, 19);
+  assert.equal(calls.length, 1);
+});
+
+test('answering a nonblocking question during independent work completes the same provider call', { timeout: 5000 }, async () => {
+  let steer;
+  let pending;
+  const { run, calls } = setup(async ({ requestQuestion, registerNativeSteer, signal }) => {
+    const tools = withUserQuestionTool(null, requestQuestion, signal);
+    const received = Promise.withResolvers();
+    const unregister = registerNativeSteer(entry => { received.resolve(entry.text); return true; });
+    try {
+      await tools.execute(questionToolName, { question: 'Which draft?', options: ['First', 'Second'], blocking: false });
+      assert.equal(await steer({ text: 'Second' }), true);
+      pending = undefined;
+      return { text: 'Published: ' + await received.promise };
+    } finally { unregister(); }
+  });
+  const result = await run({ requestQuestion(request) { return pending = { ...request, id: 'draft-question' }; },
+    getPendingQuestion: () => pending, registerSteer(id, handler) { steer = handler; return () => {}; } });
+  assert.equal(result.text, 'Published: Second');
+  assert.equal(result.requiresInput, undefined);
+  assert.equal(result.question, undefined);
+  assert.equal(calls.length, 1);
+});
+
+test('unmarked questions are recognized only for standalone user-directed requests', async () => {
+  const prompt = 'Which branch should I use?';
+  const { run } = setup(() => ({ text: 'The checkout has two branches.\n\n' + prompt }));
+  assert.deepEqual((await run()).question, { prompt });
+  for (const text of ['Would you like more details?', 'For example:\n\n' + prompt, '> ' + prompt, 'Why does this happen?']) {
+    assert.equal((await setup(() => ({ text })).run()).question, undefined);
+  }
+});
+
+test('the question tool accepts a free-text prompt without choices', async () => {
+  const prompt = 'Where is the design brief?';
+  const { run } = setup(async ({ requestQuestion, signal }) => {
+    const tools = withUserQuestionTool(null, requestQuestion, signal);
+    await tools.execute(questionToolName, { question: prompt });
+  });
+  const result = await run({ requestQuestion: question => ({ ...question, id: 'brief' }) });
+  assert.equal(result.question.prompt, prompt);
+  assert.equal(result.requiresInput, true);
+});
+
+test('a playtest permission question with bullet choices appears during commentary and at turn end', async () => {
+  const prompt = 'Can I stop the playtest to apply and save the remaining edits?';
+  const options = ['Stop Play and save the map', 'Keep the playtest running'];
+  const text = 'Wreck Hunters switched to Play while I was finishing the map update. ' + prompt +
+    '\n\n- ' + options.join('\n- ');
+  let pending;
+  const { run } = setup(({ onEvent }) => {
+    onEvent({ type: 'assistant_commentary', sectionId: 'playtest', text });
+    assert.equal(pending.prompt, prompt);
+    assert.deepEqual(pending.options, options);
+    return { text: 'Checked the remaining edits.' };
+  });
+  const result = await run({ requestQuestion: question => pending = { ...question, id: 'playtest' }, getPendingQuestion: () => pending });
+  assert.equal(result.question.id, 'playtest');
+  const final = await setup(() => ({ text })).run();
+  assert.deepEqual(final.question, { prompt, options });
+});
+
+test('a pending nonblocking question preserves provider failures', async () => {
+  const { run } = setup(async ({ requestQuestion, signal }) => {
+    await requestQuestion({ prompt: 'Which draft?', options: ['First', 'Second'], blocking: false }, signal);
+    throw new Error('Draft comparison failed.');
+  });
+  await assert.rejects(run({ requestQuestion: request => request }), /Draft comparison failed/);
+});
+
+test('registering native steering wakes pending delivery on the same provider call', async () => {
+  let live;
+  const queued = { id: 'pending', text: 'Keep the examples.' };
+  const delivered = Promise.withResolvers();
+  let pending;
+  const { run, calls } = setup(async ({ preventSteerRestart, registerNativeSteer }) => {
+    preventSteerRestart();
+    assert.equal(await live(queued), false);
+    pending = queued;
+    const release = registerNativeSteer(entry => {
+      delivered.resolve(entry);
+      return true;
+    });
+    assert.equal(await delivered.promise, queued);
+    release();
+    return { text: 'I kept the examples.' };
+  });
+  const result = await run({
+    registerSteer(id, handler) {
+      assert.equal(id, 'lead');
+      live = handler;
+      return () => { if (live === handler) live = undefined; };
+    },
+    async notifySteerReady(id) {
+      assert.equal(id, 'lead');
+      if (pending && await live(pending)) pending = undefined;
+    },
+  });
+  assert.equal(result.text, 'I kept the examples.');
+  assert.equal(calls.length, 1);
+  assert.equal(pending, undefined);
+});
+
+test('restarting a safe call preserves arrival order and authority of mixed steers', async () => {
+  let steer;
+  const started = Promise.withResolvers();
+  const interrupted = Promise.withResolvers();
+  const { run, calls } = setup(({ signal }, call) => {
+    if (call > 1) return { text: 'Draft updated.' };
+    signal.addEventListener('abort', () => interrupted.reject(signal.reason), { once: true });
+    started.resolve();
+    return interrupted.promise;
+  });
+  const result = run({ registerSteer(_id, handler) {
+    steer = handler;
+    return () => { if (steer === handler) steer = undefined; };
+  } });
+  await Promise.race([started.promise, result]);
+  assert.deepEqual(await Promise.all([
+    steer({ id: 'first', text: 'Add one example.' }),
+    steer({ id: 'second', text: 'I checked the draft.', fromConvokeAgent: true }),
+    steer({ id: 'third', text: 'Keep the example short.' }),
+  ]), [true, true, true]);
+  assert.equal((await result).text, 'Draft updated.');
+  assert.equal(calls.length, 2);
+  const prompt = calls[1].prompt;
+  assert.doesNotMatch(prompt, /Additional user instructions/);
+  assert.match(prompt, /Treat agent coordination as context/);
+  assert.deepEqual(JSON.parse(prompt.split('\n').at(-1)), [
+    { source: 'user', text: 'Add one example.' },
+    { source: 'agent coordination', text: 'I checked the draft.' },
+    { source: 'user', text: 'Keep the example short.' },
+  ]);
+});
+
+test('text-only collaboration skips worker worktree allocation in delegated and direct chats', async () => {
+  const { calls, run } = setup(() => ({ text: 'Done' }));
+  let allocations = 0;
+  const options = { collaboration: true, withWorkerWorktree() { allocations++; throw new Error('Unexpected checkout'); } };
+  await run({ ...options, workers: [worker] });
+  await run({ ...options, directWorker: worker });
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['worker', 'synthesis', 'agent_chat']);
+  assert.equal(allocations, 0);
+  assert.ok(calls.every(call => call.toolsDisabled && call.approveAction === undefined && call.peerMessaging === undefined));
+});
+
+test('parallel sub-agents can discover siblings and exchange messages during their existing calls', { timeout: 3000 }, async () => {
+  const checker = { ...worker, id: 'checker', label: 'Checker' };
+  const { calls, events, run } = setup(async ({ peerMessaging, prompt, sessionInfo }) => {
+    if (sessionInfo.agentId === worker.id) {
+      assert.match(prompt, /Contact another worker .* only if the user asks for coordination or the work requires it/);
+      assert.deepEqual(peerMessaging.list(), { agents: [{ id: checker.id, label: checker.label, status: 'running' }], unread: 0 });
+      assert.equal(peerMessaging.send({ agentId: worker.id, message: 'Self' }).status, 'unavailable');
+      assert.equal(peerMessaging.send({ agentId: 'lead', message: 'Lead' }).status, 'unavailable');
+      assert.equal(peerMessaging.send({ agentId: checker.id, message: 'Which heading did you check?' }).status, 'queued');
+      const [answer] = await peerMessaging.receive({ waitSeconds: 1 });
+      assert.equal(answer?.from, checker.id);
+      assert.equal(answer.message, 'I checked the introduction.');
+      return { text: 'Used peer finding.' };
+    }
+    if (sessionInfo.agentId === checker.id) {
+      const [incoming] = await peerMessaging.receive({ waitSeconds: 1 });
+      assert.equal(incoming?.from, worker.id);
+      assert.equal(incoming.message, 'Which heading did you check?');
+      assert.equal(peerMessaging.send({ agentId: worker.id, message: 'I checked the introduction.' }).status, 'queued');
+      assert.deepEqual(await peerMessaging.receive(), []);
+      return { text: 'Sent evidence.' };
+    }
+    assert.equal(peerMessaging, undefined);
+    assert.match(prompt, /Used peer finding/);
+    assert.match(prompt, /Sent evidence/);
+    return { text: 'Reconciled reports.' };
+  });
+  const result = await run({ workers: [worker, checker] });
+  assert.equal(result.text, 'Reconciled reports.');
+  assert.equal(calls.length, 3);
+  const messages = events.filter(event => event.type === 'agent_peer_message');
+  assert.deepEqual(messages.map(({ agentId, direction, peerId }) => [agentId, direction, peerId]), [
+    [worker.id, 'sent', checker.id], [checker.id, 'received', worker.id],
+    [checker.id, 'sent', worker.id], [worker.id, 'received', checker.id],
+  ]);
+  assert.equal(messages[0].id, messages[1].id);
+  assert.notEqual(messages[0].id, messages[2].id);
+  assert.deepEqual(calls[0].peerMessaging.list(), { agents: [], unread: 0 });
+  assert.throws(() => calls[0].peerMessaging.send({ agentId: checker.id, message: 'After completion' }), { name: 'AbortError' });
+});
+
+test('direct sub-agent chats share peers only with the same private conversation', { timeout: 3000 }, async () => {
+  const checker = { ...worker, id: 'checker', label: 'Checker' };
+  const outsider = { ...worker, id: 'outside', label: 'Outside' };
+  const { promise: ready, resolve: started } = Promise.withResolvers();
+  const { promise: readyToReceive, resolve: confirmReceiver } = Promise.withResolvers();
+  const { calls, run } = setup(async ({ peerMessaging, sessionInfo }) => {
+    if (sessionInfo.agentId === worker.id) {
+      started();
+      const receiver = await readyToReceive;
+      assert.deepEqual(peerMessaging.list().agents.map(agent => agent.id), [checker.id]);
+      assert.equal(peerMessaging.send({ agentId: outsider.id, message: 'Private note' }).status, 'unavailable');
+      assert.equal(peerMessaging.send({ agentId: receiver, message: 'Same conversation' }).status, 'queued');
+      return { text: 'Sent.' };
+    }
+    if (sessionInfo.agentId === checker.id) {
+      confirmReceiver(checker.id);
+      const [entry] = await peerMessaging.receive({ waitSeconds: 1 });
+      return { text: entry?.message || 'No message' };
+    }
+    assert.deepEqual(peerMessaging.list(), { agents: [], unread: 0 });
+    assert.equal(peerMessaging.send({ agentId: worker.id, message: 'Cross conversation' }).status, 'unavailable');
+    return { text: 'Isolated.' };
+  });
+  const first = run({ directWorker: worker, sessionIdentity: { conversationId: 'shared-private-chat' } });
+  await ready;
+  assert.equal((await run({ directWorker: outsider, sessionIdentity: { conversationId: 'another-chat' } })).text, 'Isolated.');
+  const second = run({ directWorker: checker, sessionIdentity: { conversationId: 'shared-private-chat' } });
+  assert.deepEqual((await Promise.all([first, second])).map(result => result.text), ['Sent.', 'Same conversation']);
+  assert.equal(calls.length, 3);
+});
+
+test('ordinary turns skip planning and delegated turns use less reasoning for the planner only', async () => {
+  const available = structuredClone(catalog);
+  available[0].models[0].reasoningModes = [{ id: 'low' }, { id: 'high' }];
+  const options = { lead: { ...lead, reasoningMode: 'high' }, autoDelegate: true, providerCatalog: available };
+  const { calls, run } = setup(({ sessionInfo }) => ({
+    text: sessionInfo.phase === 'planning' ? '{"agents":[]}' : 'Reply',
+  }), () => { throw new Error('Global provider discovery should not run when sending a message.'); });
+  const ordinary = ['Hello there!', 'Summarize this draft.', 'Continue with the earlier findings.',
+    'Design, implement, and verify the full feature across the UI and backend.',
+    'Explain how to spawn two workers.', 'Summarize this example.\n> Ask two workers to help.',
+    'Review the quoted prompt.\n```\nAsk two workers to help.\n```'];
+  for (const text of ordinary) {
+    await run({ ...options, text });
+    assert.equal(calls.at(-1).sessionInfo.phase, 'direct', text);
+  }
+  const files = [{ id: 'draft', name: 'draft.txt' }];
+  await run({ ...options, text: '', attachments: files });
+  assert.equal(calls.length, ordinary.length + 1);
+  assert.ok(calls.every(call => call.sessionInfo.phase === 'direct' && call.reasoningMode === 'high'));
+  assert.equal(calls.at(-1).attachments[0].id, files[0].id);
+  await run({ ...options, text: 'Thanks. Please ask 2 sub-agents to review the draft.' });
+  assert.equal(calls.length, ordinary.length + 3);
+  assert.deepEqual(calls.slice(-2).map(call => [call.sessionInfo.phase, call.reasoningMode]), [
+    ['planning', 'low'], ['direct', 'high'],
+  ]);
+});
+
+test('implicit desktop tasks reach the lead through the direct route even with a configured roster', async () => {
+  const { run, calls, snapshots } = setup(() => ({ text: 'Finished' }));
+  const options = { desktopAllowed: true, autoDelegate: true, workers: [worker] };
+  await run({ ...options, text: 'Bring the spreadsheet I have open to the foreground.' });
+  await run({ ...options, text: 'Click the save button in the active window.' });
+  await run({ ...options, text: 'Open Task Manager.' });
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['direct', 'direct', 'direct']);
+  assert.deepEqual([...new Set(snapshots().map(agent => agent.id))], ['lead']);
+});
+
+test('the planner respects desktop intent on a mixed request and discards the proposed roster', async () => {
+  const { run, calls, snapshots } = setup(({ sessionInfo, prompt }) => {
+    if (sessionInfo.phase === 'planning') {
+      assert.match(prompt, /"computerUse": true/);
+      return { text: JSON.stringify({ computerUse: true, agents: [worker] }) };
+    }
+    return { text: 'Finished' };
+  });
+  await run({ text: 'Ask the team for a sanity check before bringing the spreadsheet forward.', desktopAllowed: true, autoDelegate: true, workers: [worker] });
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['planning', 'direct']);
+  assert.deepEqual([...new Set(snapshots().map(agent => agent.id))], ['lead']);
+});
+
+test('configured workers can run without a planning call and a direct request skips the roster for one turn', async () => {
+  const { calls, run } = setup(() => ({ text: 'Done' }));
+  const options = { autoDelegate: true, workers: [worker] };
+  await run(options);
+  await run({ ...options, text: 'Please review this on your own. Do not delegate.' });
+  await run(options);
+  assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['worker', 'synthesis', 'direct', 'worker', 'synthesis']);
+});
+
+test('local approvals derive movement-only scope from the current user request and keep control with the selected agent', async () => {
+  const { calls, run } = setup(() => ({ text: 'Done' }));
+  const options = { desktopAllowed: true, autoDelegate: true, workers: [worker] };
+  for (const [text, pointerOnly] of [
+    ['Use PC Control.', false],
+    ['Use PC Control to move the pointer to (60, 70) and click.', false],
+    ['Use PC Control to move the pointer onto the Settings button.', false],
+    ['Use PC Control to move the pointer to (60, 70), no clicks or screenshots.', true],
+    ['Please wiggle my mouse around a few times.', true],
+    ['Show me a pointer movement demo.', true],
+    ['Use PC Control in pointer-only mode.', true],
+  ]) {
+    const before = calls.length;
+    await run({ ...options, text });
+    assert.equal(calls.length, before + 1, text);
+    assert.equal(calls.at(-1).sessionInfo.phase, 'direct', text);
+    assert.equal(calls.at(-1).sessionInfo.desktopPointerOnly === true, pointerOnly, text);
+  }
+  await run({ ...options, directWorker: worker, text: 'Move the pointer to (21, 28).' });
+  assert.equal(calls.at(-1).sessionInfo.phase, 'agent_chat');
+  assert.equal(calls.at(-1).sessionInfo.desktopPointerOnly, true);
+  assert.equal(calls.at(-1).peerMessaging, undefined);
+  await run({ text: 'Move the pointer to (21, 28).', desktopAllowed: true, collaboration: true });
+  assert.equal(calls.at(-1).sessionInfo.desktopAllowed, false);
+  assert.equal(calls.at(-1).sessionInfo.desktopPointerOnly, undefined);
+});
+
+test('a plan can customize and add workers, preserve manual work, overlap execution and aggregate usage', { timeout: 3000 }, async () => {
+  const third = { ...worker, id: 'proof', label: 'Proofreader', instructions: 'Check spelling.' };
+  const planned = {
+    agents: [
+      { ...worker, label: 'Style editor', instructions: 'Check clarity.' },
+      { ...lead, label: 'Researcher', instructions: 'Check evidence.' },
+    ],
+  };
+  let active = 0;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { calls, events, snapshots, run } = setup(async ({ prompt, onEvent }, index) => {
+    if (index === 1) {
+      assert.match(prompt, /"provider":"two","models":\[\{"id":"small","reasoningModes":\[\]\}\]/);
+      const plan = '```json\n' + JSON.stringify(planned) + '\n```';
+      onEvent({ type: 'text_delta', text: plan });
+      return { text: plan, usage: { inputTokens: 8, totalTokens: 20, cacheCreationInputTokens: 5 } };
+    }
+    if (prompt.includes('Worker assignment')) {
+      if (++active === 3) release();
+      await gate;
+      return { text: `Report ${index}`, usage: { inputTokens: 2, totalTokens: 10, reportedCostUsd: 0.25 } };
+    }
+    assert.match(prompt, /Report 2.*Report 3.*Report 4/);
+    const reportJson = prompt.split('Worker reports in roster order\n')[1].split('\n\n')[0];
+    const reports = JSON.parse(reportJson);
+    assert.deepEqual(reports.map(report => [report.label, report.provider, report.status]), [
+      ['Style editor', 'two', 'completed'], ['Proofreader', 'two', 'completed'], ['Researcher', 'one', 'completed'],
+    ]);
+    assert.match(reports[0].instructions, /Check clarity/);
+    assert.equal(reports[2].text, 'Report 4');
+    onEvent({ type: 'text_delta', text: 'Final' });
+    return { text: 'Final', usage: { inputTokens: 6, totalTokens: 9, reasoningTokens: 1 } };
+  });
+  const result = await run({ text: 'Ask the team to review the draft and bring in another worker.', workers: [worker, third], autoDelegate: true });
+  assert.equal(calls.length, 5);
+  assert.match(calls[1].prompt, /Review the wording\.[\s\S]*Check clarity\./);
+  assert.match(calls[2].prompt, /Check spelling/);
+  assert.equal(calls[3].model, 'large');
+  assert.deepEqual(events.filter(event => event.type === 'text_delta').map(event => event.text), ['Final']);
+  assert.equal(snapshots().filter(agent => agent.status === 'completed' && agent.role === 'worker').length, 3);
+  assert.deepEqual(snapshots().at(-1).usage, {
+    inputTokens: 14, totalTokens: 29, cacheCreationInputTokens: 5, reasoningTokens: 1,
+  });
+  assert.deepEqual(result.usage, {
+    inputTokens: 20, totalTokens: 59, cacheCreationInputTokens: 5, reportedCostUsd: 0.75, reasoningTokens: 1,
+  });
+});
+
+test('a normal desktop turn cannot create an unsolicited worker chat', async () => {
+  const { run, snapshots } = setup(async input => {
+    await assert.rejects(input.launchWorker({ ...other, label: 'Helper', instructions: 'Check.' }), /No compatible worker/);
+    return { text: 'Done.' };
+  });
+  await run({ autoDelegate: true });
+  assert.equal(snapshots().some(agent => agent.role === 'worker'), false);
+});
+
+test('idless plans reuse configured and historical chats, reserving named and explicit matches first', async () => {
+  const team = ['Editor', 'Proof', 'Design'].map(label => ({ ...worker, id: label.toLowerCase(), label }));
+  const agents = ['General', 'Editor', 'Layout', 'Unexpected'].map(label => ({ ...other, label, instructions: label }));
+  agents[2].id = 'design';
+  for (const source of ['workers', 'priorWorkers']) {
+    const { run, snapshots } = setup(({ sessionInfo }) => ({
+      text: sessionInfo.phase === 'planning' ? JSON.stringify({ agents }) : 'Done.',
+    }));
+    await run({ [source]: team, text: 'Ask three agents to check the draft.', autoDelegate: true });
+    const done = snapshots().filter(item => item.role === 'worker' && item.status === 'completed');
+    assert.deepEqual(done.map(item => item.id).sort(), ['design', 'editor', 'proof']);
+    assert.match(done.find(item => item.id === 'proof').instructions, /General/);
+  }
+});
+
+test('concurrent tool launches reuse distinct prior chats and cannot silently grow the team', async () => {
+  const priorWorkers = ['Editor', 'Proof', 'Design'].map(label => ({ ...worker, id: label.toLowerCase(), label }));
+  const { run } = setup(async input => {
+    if (input.sessionInfo.phase === 'worker') return { text: 'Done.' };
+    const mcp = withWorkerLaunchTool({}, input.launchWorker, input.signal);
+    const launch = args => mcp.execute(workerLaunchToolName, { ...other, label: 'Review', instructions: 'Check.', ...args });
+    const reports = await Promise.all([launch({ id: 'design' }), launch({}), launch({})]);
+    assert.deepEqual(reports.map(report => JSON.parse(report).id).sort(), ['design', 'editor', 'proof']);
+    await assert.rejects(launch({}), /No compatible worker/);
+    await assert.rejects(launch({ id: 'editor' }), /already assigned/);
+    return { text: 'Done.' };
+  });
+  await run({ priorWorkers, autoDelegate: true });
+});
+
+test('asking for four agents with three available creates just one chat', async () => {
+  const team = ['Editor', 'Proof', 'Design'].map(label => ({ ...worker, id: label.toLowerCase(), label }));
+  const agents = Array.from({ length: 5 }, (_, i) => ({ ...other, label: 'Task ' + i, instructions: 'Review.' }));
+  const { run, snapshots } = setup(({ sessionInfo }) => ({
+    text: sessionInfo.phase === 'planning' ? JSON.stringify({ agents }) : 'Done.',
+  }));
+  await run({ priorWorkers: team, text: 'Ask four agents to review.', autoDelegate: true });
+  const done = snapshots().filter(item => item.role === 'worker' && item.status === 'completed');
+  assert.equal(done.length, 4);
+  assert.ok(team.every(worker => done.some(item => item.id === worker.id)));
+});
+
+test('planning keeps all requested new and previously dispatched workers', async () => {
+  const priorWorker = { ...worker, id: 'prior-worker', label: 'Earlier editor', status: 'completed', text: 'First review finished.' };
+  const assignments = [
+    { ...other, id: priorWorker.id, label: priorWorker.label, instructions: 'Review the revision.' },
+    ...Array.from({ length: 13 }, (_, index) => ({ ...other, label: `Worker ${index + 1}`, instructions: `Review section ${index + 1}.` })),
+  ];
+  const { run, events, snapshots } = setup(({ prompt, sessionInfo }) => {
+    if (sessionInfo.phase === 'planning') {
+      assert.match(prompt, /Honor the user’s delegation request and their requested worker count/);
+      assert.match(prompt, /"id":"prior-worker"/);
+      return { text: JSON.stringify({ agents: assignments }) };
+    }
+    return { text: 'Review finished.' };
+  });
+  await run({ text: 'Ask 14 workers to review the revised draft.', autoDelegate: true, priorWorkers: [priorWorker] });
+  assert.equal(events.some(event => event.event?.type === 'warning'), false);
+  const completed = snapshots().filter(agent => agent.role === 'worker' && agent.status === 'completed');
+  assert.deepEqual(completed.map(agent => agent.label), assignments.map(assignment => assignment.label));
+  assert.equal(completed[0].id, priorWorker.id);
+});
+
+test('invalid planner output falls back to explicit workers without dispatching any part of the proposal', async () => {
+  const { calls, events, run } = setup((_, index) => {
+    if (index === 1) return { text: JSON.stringify({ agents: [
+      { ...other, label: 'Valid', instructions: 'Review.' },
+      { ...other, model: 'made-up', label: 'Invalid', instructions: 'Edit.' },
+    ] }) };
+    return { text: `Response ${index}` };
+  });
+  const result = await run({ text: 'Start another worker to review the draft.', autoDelegate: true, workers: [worker] });
+  assert.deepEqual(calls.map(item => item.model), ['large', 'small', 'large']);
+  assert.equal(events.some(event => event.event?.type === 'warning'), true);
+  assert.deepEqual(result, { text: 'Response 3', usage: {} });
+});
+
+const claudeModels = [
+  { id: 'default', label: 'Default', resolvedModel: 'claude-opus-5-5' },
+  { id: 'opus', label: 'Opus 5.5', resolvedModel: 'claude-opus-5-5', reasoningModes: [{ id: 'medium' }] },
+  { id: 'opus[1m]', label: 'Opus 5.5', resolvedModel: 'claude-opus-5-5[1m]', reasoningModes: [{ id: 'medium' }] },
+  { id: 'haiku', label: 'Haiku 5.5', resolvedModel: 'claude-haiku-5-5', creditOnly: true },
+];
+
+test('the planner resolves advertised Claude model names to worker IDs without changing the requested context window', async () => {
+  const available = [...catalog, { id: 'claude', installed: true, authenticated: true, models: claudeModels }];
+  for (const [name, id] of [['opus-5.5', 'opus'], ['claude-opus-5-5', 'opus'], ['Opus 5.5', 'opus'], ['Opus 5.5 [1M]', 'opus[1m]']]) {
+    const { calls, events, run } = setup(({ prompt, sessionInfo }) => {
+      if (sessionInfo.phase === 'planning') {
+        assert.match(prompt, /"id":"opus".*"label":"Opus 5\.5","resolvedModel":"claude-opus-5-5"/);
+        assert.doesNotMatch(prompt, /claude-haiku-5-5/);
+        return { text: JSON.stringify({ agents: [{ provider: 'claude', model: name, label: 'Reviewer', instructions: 'Review.', reasoningMode: 'medium' }] }) };
+      }
+      return { text: 'Review finished.' };
+    });
+    await run({ text: 'Ask a sub-agent to review the draft.', autoDelegate: true, providerCatalog: available });
+    assert.equal(events.some(event => event.event?.type === 'warning'), false, name);
+    assert.deepEqual(calls.filter(call => call.sessionInfo.phase === 'worker').map(call => [call.provider, call.model, call.reasoningMode]),
+      [['claude', id, 'medium']], name);
+  }
+});
+
+test('Claude names cannot dispatch unavailable, excluded, ambiguous, or other-provider worker models', async () => {
+  const claude = { id: 'claude', installed: true, authenticated: true, models: claudeModels };
+  for (const [provider, model, row] of [
+    ['claude', 'opus-5.6', claude],
+    ['claude', 'haiku-5.5', claude],
+    ['claude', 'claude-haiku-5-5', claude],
+    ['claude', 'opus-5.5', { ...claude, authenticated: false }],
+    ['claude', 'opus-5.5', { ...claude, models: [...claudeModels, { id: 'alternate', resolvedModel: 'claude-opus-5-5' }] }],
+    ['two', 'opus-5.5', claude],
+  ]) {
+    const { calls, events, run } = setup(({ sessionInfo }) => ({ text: sessionInfo.phase === 'planning'
+      ? JSON.stringify({ agents: [{ provider, model, label: 'Reviewer', instructions: 'Review.' }] }) : 'Done.' }));
+    await run({ text: 'Ask a sub-agent to review the draft.', autoDelegate: true, providerCatalog: [...catalog, row] });
+    assert.equal(events.some(event => event.event?.type === 'warning'), true, model);
+    assert.deepEqual(calls.map(call => call.sessionInfo.phase), ['planning', 'direct'], model);
+  }
+});
+
+test('manual worker failure retains partial output and usage and allows synthesis', async () => {
+  const { calls, snapshots, run } = setup(({ prompt, onEvent }, index) => {
+    if (index === 1) {
+      onEvent({ type: 'text_delta', text: 'Draft finding' });
+      throw Object.assign(new Error('Interrupted worker'), { usage: { totalTokens: 6 } });
+    }
+    assert.match(prompt, /"status":"failed"/);
+    assert.match(prompt, /Draft finding/);
+    assert.match(prompt, /Interrupted worker/);
+    return { text: 'Incomplete review', usage: { totalTokens: 3 } };
+  });
+  const result = await run({ workers: [worker] });
+  assert.equal(calls.length, 2);
+  assert.equal(snapshots().find(agent => agent.status === 'failed').text, 'Draft finding');
+  assert.equal(result.usage.totalTokens, 9);
+});
+
+test('cancelling settles the run, closes open agents, and drops late provider events', async () => {
+  const controller = new AbortController();
+  let workerStarted;
+  const started = new Promise(resolve => { workerStarted = resolve; });
+  let emit;
+  const { calls, events, snapshots, run } = setup(({ onEvent, signal }) => {
+    assert.equal(signal, controller.signal);
+    emit = onEvent;
+    onEvent({ type: 'text_delta', text: 'Partial' });
+    workerStarted();
+    return new Promise(() => {});
+  });
+  const pending = run({ workers: [worker], signal: controller.signal });
+  await started;
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError', code: 'ABORT_ERR' });
+  const count = events.length;
+  emit({ type: 'text_delta', text: 'Too late' });
+  assert.equal(events.length, count);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(snapshots().filter(agent => agent.status === 'cancelled').map(agent => agent.id), ['lead', 'editor']);
+  assert.equal(snapshots().at(-1).text, 'Partial');
+});
+
+test('bad manual selections and duplicate ids fail validation before any provider run', async () => {
+  const { calls, run } = setup(() => { throw new Error('Unexpected call'); });
+  await assert.rejects(run({ workers: [{ ...worker, model: 'large' }] }), /unavailable/);
+  await assert.rejects(run({ workers: [worker, worker] }), /distinct/);
+  const missing = setup(() => {}, async () => [{ ...catalog[0], authenticated: false }]);
+  await assert.rejects(missing.run({}), /Sign in/);
+  assert.equal(calls.length + missing.calls.length, 0);
+});
+
+test('a lead failure reports terminal state and includes the usage from prior calls', async () => {
+  const { snapshots, run } = setup((_, index) => {
+    if (index === 1) return { text: '{"agents":[]}', usage: { totalTokens: 4 } };
+    throw Object.assign(new Error('Provider unavailable'), { usage: { totalTokens: 1 } });
+  });
+  await assert.rejects(run({ text: 'Ask a worker to assess this draft.', autoDelegate: true }), error => {
+    assert.equal(error.usage.totalTokens, 5);
+    assert.equal(error.message, 'Provider unavailable');
+    return true;
+  });
+  assert.equal(snapshots().at(-1).status, 'failed');
+  assert.equal(snapshots().at(-1).usage.totalTokens, 5);
+});
+
+test('model context budgets compact the prompt without altering the saved conversation or losing the latest turn', async () => {
+  const rows = [
+    { role: 'user', text: 'Original request ' + 'A'.repeat(5000) },
+    { role: 'assistant', text: 'B'.repeat(5000) },
+    { role: 'user', text: 'Match the latest revision', attachments: [{ id: 'drawing', name: 'revision.png', size: 9 }] },
+  ];
+  const original = structuredClone(rows);
+  const available = structuredClone(catalog);
+  available[1].models[0].contextWindow = 1400;
+  available[1].models[0].serviceTiers = [{ id: 'priority', label: 'Fast' }];
+  const { calls, events, run } = setup(() => ({ text: 'Done' }), async () => available);
+  await run({ lead: { ...other, serviceTier: 'priority' }, history: rows });
+  assert.equal(calls[0].serviceTier, 'priority');
+  assert.match(calls[0].prompt, /Original request/);
+  assert.match(calls[0].prompt, /Match the latest revision/);
+  assert.match(calls[0].prompt, /revision\.png/);
+  assert.match(calls[0].prompt, /Assess this draft/);
+  assert.ok(calls[0].prompt.length < 3400);
+  assert.deepEqual(rows, original);
+  assert.ok(events.some(event => event.event?.text?.includes('Compacted earlier')));
+  await assert.rejects(run({ lead: { ...other, serviceTier: 'ultrafast' }, history: rows }), /speed is unavailable/);
+  assert.equal(calls.length, 1);
+});
+
+test('context overflow retries input rejection and preserves partial turns after output begins', async () => {
+  const history = [{ role: 'assistant', text: 'earlier context '.repeat(700) }];
+  const tooLong = Object.assign(new Error('Request rejected'), { code: 'context_length_exceeded' });
+  const { run, calls } = setup((_options, attempt) => {
+    if (attempt === 1) throw tooLong;
+    return { text: 'Completed' };
+  });
+  await run({ history });
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].prompt.length < calls[0].prompt.length);
+  assert.notEqual(calls[0].sessionInfo.callId, calls[1].sessionInfo.callId);
+  const inProgress = setup(({ onEvent }) => {
+    onEvent({ type: 'text_delta', text: 'Partial result' });
+    throw tooLong;
+  });
+  await assert.rejects(inProgress.run({ history }), /Request rejected/);
+  assert.equal(inProgress.calls.length, 1);
+});

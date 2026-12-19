@@ -1,0 +1,651 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const test = require('node:test');
+const vm = require('node:vm');
+const { sameSnapshotValue } = require('./stream-updates');
+const { label: responseStatus, inlineLabel } = require('./response-status');
+
+test('visible answers have no redundant streaming or finishing line and keep real tool status', () => {
+  const run = { status: 'running', events: [{ type: 'provider_call_started', phase: 'direct' },
+    { type: 'text_delta', text: 'Done.' }] };
+  assert.equal(inlineLabel(run, 'lead', 'running', 'Done.'), '');
+  assert.equal(inlineLabel(run, 'lead', 'running', ''), 'Streaming a response…');
+  run.events.push({ type: 'command_activity', status: 'running' });
+  assert.equal(inlineLabel(run, 'lead', 'running', 'Done.'), 'Running a command…');
+  run.events.push({ type: 'provider_call_finished', status: 'completed' });
+  assert.equal(inlineLabel(run, 'lead', 'running', 'Done.'), '');
+});
+
+test('the lead shows follow-up work while a sub-agent is running', () => {
+  const run = { status: 'running', agents: [{ id: 'lead', role: 'lead', status: 'running' },
+    { id: 'worker', role: 'worker', status: 'running' }], events: [] };
+  assert.equal(responseStatus(run), 'Waiting for 1 sub-agent…');
+  run.events.push({ type: 'provider_call_started', agentId: 'lead', phase: 'coordination', callId: 'follow-up' });
+  assert.equal(responseStatus(run), 'Working on your follow-up…');
+  run.events.push({ type: 'provider_call_finished', agentId: 'lead', callId: 'follow-up', status: 'completed' });
+  assert.equal(responseStatus(run), 'Waiting for 1 sub-agent…');
+});
+
+function element(tagName) {
+  const listeners = new Map();
+  const attributes = new Map();
+  return {
+    tagName, isConnected: true, className: '', textContent: '', value: '', dataset: {}, children: [],
+    classList: { add() {}, contains() { return false; } },
+    setAttribute(name, value) { attributes.set(name, value); },
+    getAttribute(name) { return attributes.get(name); },
+    addEventListener(type, callback) { listeners.set(type, callback); },
+    dispatch(type) { return listeners.get(type)?.({ preventDefault() {} }); },
+    expand() { this.open = true; listeners.get('toggle')?.(); },
+    prepend(...children) { this.children.unshift(...children); },
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
+    focus() {},
+    get childElementCount() { return this.children.length; },
+    get firstElementChild() { return this.children[0]; },
+  };
+}
+
+const window = {
+  convokeStreamingText: { forTurn: () => (_key, markup) => markup },
+  convokeMessageActions: { user: ({ message }) => Object.assign(element(), { textContent: message.text }) },
+};
+const questionDocument = { createElement: element, body: {} };
+vm.runInNewContext(fs.readFileSync(require.resolve('./response-activity'), 'utf8'), {
+  window, document: { createElement: element, createElementNS: element },
+});
+vm.runInNewContext(fs.readFileSync(require.resolve('./agent-question'), 'utf8'), {
+  window, document: questionDocument,
+});
+
+function labels(node) {
+  return [node.textContent, ...node.children.flatMap(labels)].filter(Boolean);
+}
+
+const startedAt = '2026-10-08T13:00:00.000Z';
+const steeredAt = '2026-10-08T13:00:01.000Z';
+const finishedAt = '2026-10-08T13:00:02.000Z';
+const command = { type: 'command_activity', agentId: 'lead', callId: 'call', commandId: 'command',
+  at: startedAt, status: 'running', command: 'Get-Location' };
+const run = { status: 'running', createdAt: startedAt, agents: [{ id: 'lead', status: 'running' }], events: [command] };
+const steer = { id: 'steer', role: 'user', text: 'Check the other folder too.', createdAt: steeredAt };
+const formatMarkup = text => Object.assign(element(), { textContent: text });
+
+test('live and archived progress use the reply media renderer for ordinary image links', () => {
+  const text = '[Here’s the garage marker preview](WreckHunters/GarageOwner/GarageOwner.png).';
+  const update = { type: 'assistant_commentary_delta', agentId: 'lead', sectionId: 'update', text };
+  const options = { run: { ...run, events: [update] }, key: 'preview', agentId: 'lead', steers: [],
+    formatMarkup, formatAnswer: value => formatMarkup('preview: ' + value) };
+  const live = window.convokeResponseActivity.render({ ...options, live: true });
+  const archived = window.convokeResponseActivity.history({ ...options, text: 'Done' });
+  for (const view of [live.activity, archived.body]) assert.deepEqual(labels(view), ['preview: ' + text]);
+});
+
+test('keeps the same transcript rows through equivalent workspace snapshots and detects changed activity', () => {
+  const initial = { ...run, events: [{ ...command, lastLine: 'Finished\n'.repeat(2000), files: [{ path: 'app.js', added: 3 }] }] };
+  const snapshot = structuredClone(initial);
+  assert.ok(sameSnapshotValue(initial, snapshot));
+  snapshot.events[0].files[0].added = 4;
+  assert.equal(sameSnapshotValue(initial, snapshot), false);
+  snapshot.events[0].files[0].added = 3;
+  snapshot.events[0].lastLine += 'Updated';
+  assert.equal(sameSnapshotValue(initial, snapshot), false);
+});
+
+test('renders a steer while a live command is still running', () => {
+  const result = window.convokeResponseActivity.render({ run, agentId: 'lead', key: 'live', live: true, text: '',
+    steers: [steer], formatMarkup });
+  assert.ok(labels(result.activity).includes(steer.text));
+  const group = result.activity.children.find(child => child.tagName === 'details');
+  assert.equal(group.children.length, 1);
+  group.expand();
+  assert.ok(labels(group).includes('Running a command'));
+  group.expand();
+  assert.equal(group.children.length, 2);
+});
+
+test('reconstructs activity and the steer in a finished turn with an interrupted command', () => {
+  const finished = { ...run, status: 'cancelled', finishedAt, agents: [{ id: 'lead', status: 'cancelled' }],
+    events: [command, { type: 'provider_call_finished', agentId: 'lead', callId: 'call', status: 'cancelled', at: finishedAt }] };
+  const result = window.convokeResponseActivity.history({ run: finished, agentId: 'lead', key: 'history', text: 'Done',
+    steers: [steer], formatMarkup });
+  assert.ok(labels(result.body).includes('Interrupted'));
+  assert.ok(labels(result.body).includes(steer.text));
+});
+
+test('records cross-chat delivery status and destination in the source turn', () => {
+  const message = { type: 'convoke_chat_message', agentId: 'lead', at: steeredAt, text: 'Private message content' };
+  const events = [
+    { ...message, status: 'sent', conversationId: 'research', conversationTitle: 'Research', messageId: 'sent-message' },
+    { ...message, status: 'queued', conversationId: 'design', conversationTitle: 'Design', messageId: 'queued-message' },
+    { ...message, status: 'steering', conversationId: 'implementation', conversationTitle: 'Implementation', messageId: 'steer-request' },
+    { ...message, status: 'manual', conversationId: 'implementation', conversationTitle: 'Implementation',
+      recipientAgentId: 'worker', messageId: 'retained-message' },
+    { ...message, status: 'unconfirmed', conversationId: 'review', conversationTitle: 'Review', messageId: 'unconfirmed-message' },
+  ];
+  const finished = { ...run, status: 'completed', finishedAt, events };
+  const targets = [];
+  const makeChatLink = ({ id, agentId, messageId }, label) => {
+    targets.push([id, agentId, messageId]);
+    return id === 'research' ? Object.assign(element('button'), { textContent: label }) : null;
+  };
+  const result = window.convokeResponseActivity.history({ run: finished, agentId: 'lead', key: 'deliveries', text: 'Done',
+    formatMarkup, makeChatLink });
+  const group = result.body.children.find(child => child.tagName === 'details');
+  group.expand();
+  assert.deepEqual(labels(group), [
+    'Cross-chat messages', 'Sent a message to Research', 'Open chat', 'Queued a message to Design', 'Chat unavailable',
+    'Requested a steer in Implementation', 'Chat unavailable', 'Message awaiting Send in Implementation', 'Chat unavailable',
+    'Message delivery unconfirmed in Review', 'Chat unavailable',
+  ]);
+  assert.deepEqual(targets, [
+    ['research', undefined, 'sent-message'], ['design', undefined, 'queued-message'], ['implementation', undefined, 'steer-request'],
+    ['implementation', 'worker', 'retained-message'], ['review', undefined, 'unconfirmed-message'],
+  ]);
+});
+
+function createQueue(options) {
+  function queueElement(tagName) {
+    const row = element(tagName);
+    row.classList.toggle = () => {};
+    row.matches = () => false;
+    row.contains = node => row === node || row.children.some(child => child.contains?.(node));
+    row.focus = () => { document.activeElement = row; };
+    row.closest = () => ({ querySelector: selector => selector === '.composer textarea' ? composer : null });
+    row.querySelector = selector => {
+      assert.equal(selector, 'button[aria-disabled="false"]:not([hidden])');
+      function find(node) {
+        if (node.tagName === 'button' && !node.hidden && node.getAttribute('aria-disabled') === 'false') return node;
+        return node.children?.map(find).find(Boolean);
+      }
+      return find(row);
+    };
+    row.insertBefore = (child, next) => {
+      child.parentNode = row;
+      row.children.splice(next ? row.children.indexOf(next) : row.children.length, 0, child);
+    };
+    row.remove = () => {
+      row.parentNode.children.splice(row.parentNode.children.indexOf(row), 1);
+      row.parentNode = null;
+    };
+    row.moveBefore = (child, next) => {
+      child.remove();
+      row.insertBefore(child, next);
+    };
+    return row;
+  }
+  const document = { createElement: queueElement, createElementNS: queueElement };
+  const composer = queueElement('textarea');
+  const queueWindow = { convokeMessageActions: {
+    crossChatSender: participant => participant?.id === 'convoke-agent' ? participant.name : '',
+  } };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./follow-up-queue'), 'utf8'), { window: queueWindow, document });
+  const queue = queueWindow.convokeFollowUpQueue.create(options);
+  return { queue, document, composer, list: queue.box.children[1], followUps: queueWindow.convokeFollowUpQueue };
+}
+
+test('queued sends appear before persistence, stay in their own chat, and reconcile by ID', () => {
+  const { queue, list, followUps } = createQueue({});
+  const old = { id: 'older', text: 'Before' };
+  const lane = { queuedMessages: [old], messages: [] };
+  const pending = followUps.pendingIds(lane, new Map());
+  const finish = followUps.stage('chat', 'next', 'After', 0);
+  const paint = key => queue.render(followUps.visibleMessages(key, lane, pending));
+  paint('chat');
+  assert.equal(list.children.length, 2);
+  const row = list.children[1];
+  assert.equal(row.children[1].textContent, 'Saving…');
+  assert.equal(row.children[2].children[1].getAttribute('aria-disabled'), 'true');
+  assert.equal(followUps.visibleMessages('other', lane, pending).length, 1);
+  lane.queuedMessages.push({ id: 'next', text: 'After' });
+  paint('chat');
+  assert.equal(list.children.length, 2);
+  finish();
+  paint('chat');
+  assert.equal(list.children[1], row);
+  assert.equal(row.children[1].hidden, true);
+  const cancel = followUps.stage('chat', 'failed', '', 2);
+  paint('chat');
+  assert.equal(list.children.length, 3);
+  lane.messages.push({ id: 'failed' });
+  paint('chat');
+  assert.equal(list.children.length, 2);
+  cancel();
+  paint('chat');
+  assert.equal(list.children.length, 2);
+});
+
+const heldMessage = { id: 'retained', text: 'Review both changes.\nCheck the build.', deliveryStatus: 'manual',
+  participant: { id: 'convoke-agent', name: 'Research' } };
+
+test('shows Send under a held agent message and preserves it when sending fails', async () => {
+  const receipt = Promise.withResolvers();
+  const sent = [];
+  const errors = [];
+  const { queue, list } = createQueue({
+    onRetry: id => { sent.push(id); return receipt.promise; },
+    onRemove: assert.fail,
+    onError: error => errors.push(error.message),
+  });
+  const message = heldMessage;
+  const older = { ...message, id: 'old', deliveryStatus: undefined };
+  queue.render([message, older]);
+  const [held, old] = list.children;
+  const [preview, status, actions] = held.children;
+  const [, description] = preview.children;
+  const [, body, send] = description.children;
+  assert.equal(held.dataset.messageId, message.id);
+  assert.equal(body.textContent, message.text);
+  assert.equal(send.textContent, 'Send');
+  assert.equal(send.hidden, false);
+  assert.equal(old.children[0].children[1].children[2].hidden, true);
+
+  const submit = send.dispatch('click');
+  assert.equal(send.getAttribute('aria-disabled'), 'true');
+  assert.equal(status.textContent, 'Sending…');
+  await send.dispatch('click');
+  await actions.children[1].dispatch('click');
+  assert.deepEqual(sent, ['retained']);
+  const failure = new Error('The provider is unavailable');
+  receipt.reject(failure);
+  await submit;
+  assert.deepEqual(errors, [failure.message]);
+  assert.equal(send.getAttribute('aria-disabled'), 'false');
+  assert.equal(status.textContent, 'Not delivered');
+
+  queue.render([{ ...message, deliveryStatus: 'unconfirmed' }, older]);
+  assert.equal(status.textContent, 'Delivery unconfirmed');
+  assert.equal(send.hidden, false);
+  queue.render([older]);
+  assert.deepEqual(list.children, [old]);
+});
+
+test('dismisses a held agent message immediately and keeps it hidden through stale snapshots', async () => {
+  const receipt = Promise.withResolvers();
+  const removed = [];
+  const { queue, list, document } = createQueue({
+    onRemove: id => { removed.push(id); return receipt.promise; },
+    onRetry: assert.fail,
+    onError: assert.fail,
+  });
+  const next = { id: 'next', text: 'Share the results.' };
+  queue.render([heldMessage, next]);
+  const [held, remaining] = list.children;
+  const send = held.children[0].children[1].children[2];
+  const remove = held.children[2].children[1];
+  remove.focus();
+
+  const dismiss = remove.dispatch('click');
+  assert.deepEqual(removed, [heldMessage.id]);
+  assert.deepEqual(list.children, [remaining]);
+  assert.equal(document.activeElement, remaining.children[2].children[1]);
+  queue.render([structuredClone(heldMessage), next]);
+  assert.deepEqual(list.children, [remaining]);
+  await remove.dispatch('click');
+  await send.dispatch('click');
+  assert.deepEqual(removed, [heldMessage.id]);
+
+  receipt.resolve();
+  await dismiss;
+  assert.deepEqual(list.children, [remaining]);
+});
+
+test('restores the newest queue state after dismiss fails and leaves focus in the composer', async () => {
+  const receipt = Promise.withResolvers();
+  const errors = [];
+  const { queue, list, document, composer } = createQueue({
+    onRemove: () => receipt.promise,
+    onRetry: assert.fail,
+    onError: error => errors.push(error.message),
+  });
+  queue.render([heldMessage]);
+  const remove = list.children[0].children[2].children[1];
+  remove.focus();
+  const dismiss = remove.dispatch('click');
+  assert.equal(queue.box.hidden, true);
+  assert.equal(document.activeElement, composer);
+  queue.render([{ ...heldMessage, deliveryStatus: 'unconfirmed' }]);
+  assert.equal(queue.box.hidden, true);
+
+  receipt.reject(new Error('Could not save the queue'));
+  await dismiss;
+  assert.deepEqual(errors, ['Could not save the queue']);
+  assert.equal(queue.box.hidden, false);
+  assert.equal(document.activeElement, composer);
+  assert.equal(list.children[0].children[1].textContent, 'Delivery unconfirmed');
+  assert.equal(list.children[0].children[2].children[1].getAttribute('aria-disabled'), 'false');
+});
+
+test('keeps the custom answer and controls when a live question becomes an end-of-turn question', async () => {
+  const host = element('div');
+  const update = window.convokeAgentQuestion.create(host);
+  const question = { id: 'question', prompt: 'Which plan should I use?', options: ['First plan', 'Second plan'], recommended: 1 };
+  const live = { ...run, id: 'run', pendingQuestion: question };
+  const waiting = { ...run, id: 'run', status: 'waiting_for_input' };
+  const message = { role: 'assistant', runId: 'run', question: structuredClone(question) };
+  const answers = [];
+  const receipt = Promise.withResolvers();
+  const actions = {
+    id: 'chat',
+    onAnswer: payload => {
+      answers.push({ ...payload });
+      return receipt.promise;
+    },
+    onError: assert.fail,
+  };
+
+  update({ ...actions, lane: { runs: [live] } });
+  assert.equal(host.hidden, false);
+  const card = host.firstElementChild;
+  const [prompt, choices, form, status] = card.children;
+  const [first, second, other] = choices.children;
+  assert.equal(prompt.textContent, question.prompt);
+  assert.equal(second.getAttribute('aria-description'), 'Recommended');
+  assert.equal(form.hidden, true);
+  other.dispatch('click');
+  const [input] = form.children;
+  input.value = '  Use both plans  ';
+  input.dispatch('input');
+
+  update({ ...actions, lane: { runs: [waiting], messages: [message] } });
+  assert.equal(host.firstElementChild, card);
+  assert.equal(form.hidden, false);
+  assert.equal(input.value, '  Use both plans  ');
+  form.dispatch('submit');
+  assert.equal(first.disabled, true);
+  assert.equal(status.textContent, 'Sending answer…');
+  first.dispatch('click');
+  assert.deepEqual(answers, [{ runId: 'run', questionId: 'question', text: 'Use both plans' }]);
+
+  receipt.resolve();
+  await receipt.promise;
+  update({ ...actions, lane: { runs: [{ ...waiting, status: 'completed' }], messages: [message] } });
+  assert.equal(host.hidden, true);
+  assert.equal(host.children.length, 0);
+});
+
+test('shows provider-queued answers and disables all question controls', () => {
+  const host = element('div');
+  const update = window.convokeAgentQuestion.create(host);
+  const question = { id: 'question', prompt: 'Which plan should I use?', options: ['First plan', 'Second plan'] };
+  const lane = { runs: [{ ...run, id: 'run', pendingQuestion: { ...question, answerPending: true } }] };
+  const actions = { id: 'chat', onAnswer: assert.fail, onError: assert.fail };
+
+  update({ ...actions, lane });
+  const card = host.firstElementChild;
+  const [, choices, form, status] = card.children;
+  for (const choice of choices.children) {
+    assert.equal(choice.disabled, true);
+    choice.dispatch('click');
+  }
+  assert.equal(form.firstElementChild.disabled, true);
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, 'Answer queued…');
+
+  update({ ...actions, lane: structuredClone(lane), archived: true });
+  assert.equal(host.hidden, true);
+});
+
+test('shows and submits an open-ended question from a legacy waiting worker turn', () => {
+  const host = element('div');
+  const answer = [];
+  const lane = { agentId: 'worker', runs: [{ id: 'worker-turn', status: 'waiting_for_input' }], messages: [{
+    role: 'assistant', runId: 'worker-turn', requiresInput: true, text: 'I prepared the drafts.\n\nWhich folder should I use?\n\nI can continue after that.',
+  }] };
+  assert.equal(window.convokeAgentQuestion.unanswered(lane).question.prompt, 'Which folder should I use?');
+  window.convokeAgentQuestion.create(host)({ id: 'chat', lane, onAnswer: payload => answer.push({ ...payload }), onError: assert.fail });
+  const [prompt, form] = host.firstElementChild.children;
+  assert.equal(prompt.textContent, 'Which folder should I use?');
+  assert.equal(form.hidden, false);
+  form.firstElementChild.value = 'Drafts';
+  form.dispatch('submit');
+  assert.deepEqual(answer, [{ runId: 'worker-turn', questionId: undefined, text: 'Drafts' }]);
+});
+
+test('identifies the sub-agent asking a question through the main turn', () => {
+  const host = element('div');
+  const question = { id: 'question', prompt: 'Which map should I open?', askedByAgentId: 'worker' };
+  const lane = { runs: [{ ...run, id: 'lead-turn', pendingQuestion: question }] };
+  window.convokeAgentQuestion.create(host)({ id: 'chat', lane, describeAsker: id => id === 'worker' ? 'Researcher' : '',
+    onAnswer: assert.fail, onError: assert.fail });
+  assert.deepEqual(labels(host.firstElementChild), ['From Researcher', question.prompt, 'Send']);
+});
+
+function questionComposerInput() {
+  const form = element('form');
+  const input = element('textarea');
+  const attributes = new Map();
+  const classes = new Set();
+  let banner;
+  form.classList = { add: name => classes.add(name), remove: name => classes.delete(name) };
+  Object.assign(input, { form, value: 'Existing draft', selectionStart: 1, selectionEnd: 4, selectionDirection: 'backward',
+    scrollTop: 8, scrollLeft: 0,
+    setSelectionRange(start, end, direction) { Object.assign(this, { selectionStart: start, selectionEnd: end, selectionDirection: direction }); },
+    before(node) { banner = node; },
+    setAttribute: (name, value) => attributes.set(name, value),
+    getAttribute: name => attributes.get(name) ?? null,
+    removeAttribute: name => attributes.delete(name),
+    focus() { questionDocument.activeElement = this; },
+  });
+  return { input, classes, get banner() { return banner; } };
+}
+
+test('uses the normal composer for Other and restores its draft on cancel, chat switch, and submit', async () => {
+  const fixture = questionComposerInput();
+  const { input, classes } = fixture;
+  const host = element('div');
+  const composer = window.convokeAgentQuestion.createComposer({ input, canOpen: () => true, onChange() {} });
+  const update = window.convokeAgentQuestion.create(host, composer);
+  const question = { id: 'composer-question', prompt: 'Where should I save it?', options: ['Home'] };
+  const lane = { runs: [{ ...run, id: 'composer-run', pendingQuestion: question }] };
+  const answers = [];
+  const receipt = Promise.withResolvers();
+  const actions = { onAnswer: payload => { answers.push({ ...payload }); return receipt.promise; }, onError: assert.fail };
+  const { banner } = fixture;
+  const open = () => host.firstElementChild.children[1].children[1].dispatch('click');
+  const key = name => {
+    const event = { key: name, preventDefault() { this.defaultPrevented = true; } };
+    composer.handleKey(event, candidate => candidate.key === 'Enter');
+    return event.defaultPrevented;
+  };
+  const checkDraft = () => {
+    assert.equal(composer.active, false);
+    assert.equal(input.value, 'Existing draft');
+    assert.deepEqual([input.selectionStart, input.selectionEnd, input.selectionDirection], [1, 4, 'backward']);
+    assert.equal(input.scrollTop, 8);
+    assert.equal(banner.hidden, true);
+    assert.equal(classes.has('composer-answering'), false);
+  };
+
+  update({ ...actions, id: 'chat', lane });
+  open();
+  assert.equal(questionDocument.activeElement, input);
+  assert.equal(banner.firstElementChild.textContent, 'Answering a question');
+  assert.equal(classes.has('composer-answering'), true);
+  assert.equal(input.value, '');
+  input.value = 'Discard this answer';
+  assert.equal(key('Escape'), true);
+  checkDraft();
+
+  open();
+  input.value = 'Do not copy to the next chat';
+  update({ ...actions, id: 'another-chat' });
+  checkDraft();
+
+  update({ ...actions, id: 'chat', lane });
+  open();
+  input.value = '  On the desktop  ';
+  assert.equal(key('Enter'), true);
+  checkDraft();
+  assert.deepEqual(answers, [{ runId: 'composer-run', questionId: 'composer-question', text: 'On the desktop' }]);
+  assert.equal(host.firstElementChild.children[2].textContent, 'Sending answer…');
+  receipt.resolve();
+  await receipt.promise;
+  delete questionDocument.activeElement;
+});
+
+test('finishes dictation in the answer composer before sending its text and attachments', async () => {
+  const { input } = questionComposerInput();
+  const host = element('div');
+  const answers = [];
+  const uploads = [];
+  const files = new Map([[undefined, [{ id: 'regular-file' }]]]);
+  const answerFiles = [{ id: 'answer-file' }];
+  const receipt = Promise.withResolvers();
+  let capturing = true;
+  const voice = {
+    get busy() { return capturing; },
+    get state() { return capturing ? 'recording' : 'idle'; },
+    async finish() {
+      await receipt.promise;
+      if (capturing) input.value = 'Use the attached plan';
+      capturing = false;
+    },
+    cancel() { capturing = false; },
+  };
+  const attachments = {
+    visible: () => files.get(composer.attachmentKey) ?? [],
+    beginSend(ids) {
+      uploads.push([...ids]);
+      return sent => uploads.push(sent);
+    },
+    discard: key => files.delete(key),
+  };
+  const composer = window.convokeAgentQuestion.createComposer({ input, canOpen: () => true, onChange() {},
+    getDictation: () => voice, getAttachments: () => attachments });
+  const update = window.convokeAgentQuestion.create(host, composer);
+  const question = { id: 'dictated-question', prompt: 'Which plan?', options: ['First'] };
+  const lane = { runs: [{ ...run, id: 'dictated-run', pendingQuestion: question }] };
+  update({ id: 'chat', lane, onAnswer: payload => answers.push({ ...payload }), onError: assert.fail });
+  host.firstElementChild.children[1].children[1].dispatch('click');
+  assert.deepEqual(attachments.visible(), []);
+  files.set(composer.attachmentKey, answerFiles);
+
+  const sending = composer.submit();
+  assert.equal(composer.transcribing, true);
+  assert.deepEqual(answers, []);
+  receipt.resolve();
+  await sending;
+
+  assert.deepEqual(answers, [{ runId: 'dictated-run', questionId: 'dictated-question', text: 'Use the attached plan', attachments: answerFiles }]);
+  assert.deepEqual(uploads, [['answer-file'], true]);
+  assert.equal(input.value, 'Existing draft');
+  assert.deepEqual(attachments.visible(), [{ id: 'regular-file' }]);
+  delete questionDocument.activeElement;
+});
+
+test('cancels answer dictation when leaving a question and discards its attachments', async () => {
+  const { input } = questionComposerInput();
+  const host = element('div');
+  const receipt = Promise.withResolvers();
+  const discarded = [];
+  let cancelled = false;
+  const voice = { busy: true, state: 'transcribing', finish: () => receipt.promise, cancel() { cancelled = true; } };
+  const composer = window.convokeAgentQuestion.createComposer({ input, canOpen: () => true, onChange() {},
+    getDictation: () => voice, getAttachments: () => ({ discard: key => discarded.push(key) }) });
+  const update = window.convokeAgentQuestion.create(host, composer);
+  const question = { id: 'cancelled-question', prompt: 'Where?', options: ['Home'] };
+  update({ id: 'chat', lane: { runs: [{ ...run, id: 'cancelled-run', pendingQuestion: question }] }, onAnswer: assert.fail, onError: assert.fail });
+  host.firstElementChild.children[1].children[1].dispatch('click');
+  const originalKey = composer.attachmentKey;
+  const sending = composer.submit();
+  update({ id: 'next-chat' });
+  assert.equal(cancelled, true);
+  assert.deepEqual(discarded, [originalKey]);
+  receipt.resolve();
+  await sending;
+  assert.equal(input.value, 'Existing draft');
+  delete questionDocument.activeElement;
+});
+
+test('provider footer uses live connections, never cached usage or placeholder providers', () => {
+  const footer = element('footer');
+  const context = {
+    window: { convokeUsageData: {}, addEventListener() {}, setInterval() {} },
+    document: { getElementById: () => footer, createElement: element, createElementNS: (_, tag) => element(tag) },
+  };
+  for (const script of ['./pickers', './usage']) {
+    vm.runInNewContext(fs.readFileSync(require.resolve(script), 'utf8'), context);
+  }
+  const render = providers => {
+    context.window.convokeUsage.render({ providers, providerUsage: [{ id: 'claude' }, { id: 'codex' }] });
+    return footer.children.find(item => item.className === 'cvu-footer-cards');
+  };
+  const ready = id => ({ id, installed: true, authenticated: true, status: 'ready' });
+  assert.equal(render([]).hidden, true);
+  const claude = ready('claude');
+  const codex = ready('codex');
+  const ag = { ...ready('ag'), kind: 'antigravity', label: 'Google Antigravity' };
+  const cards = render([ag, codex, claude]);
+  assert.equal(cards.hidden, false);
+  assert.deepEqual(cards.children.map(item => item.children[1].textContent), ['Claude', 'Codex', 'Google Antigravity']);
+  const iconClass = cards.children[2].children[0].getAttribute('class');
+  assert.ok(!cards.children[2].className.split(' ').includes(iconClass));
+  render([{ ...claude, authenticated: false }, { ...codex, status: 'stale' }, ag]);
+  assert.deepEqual(cards.children.map(item => item.children[1].textContent), ['Google Antigravity']);
+  render([{ ...ag, status: 'checking' }, { ...codex, installed: false }]);
+  assert.equal(cards.hidden, true);
+  assert.equal(cards.children.length, 0);
+});
+
+test('ordinary composer replies target only the current unanswered question', () => {
+  const { composerReply, create } = window.convokeAgentQuestion;
+  const lane = { runs: [{ id: 'turn', status: 'running', pendingQuestion: { id: 'q', prompt: 'Continue?' } }] };
+  assert.deepEqual({ ...composerReply(lane, 'Go ahead') }, { runId: 'turn', questionId: 'q' });
+  assert.equal(composerReply(lane, ''), undefined);
+  lane.runs[0].pendingQuestion.answerPending = true;
+  assert.equal(composerReply(lane, 'More'), undefined);
+  const host = element('div');
+  create(host, {})({ id: 'chat', lane, onAnswer: assert.fail });
+  assert.equal(host.hidden, true);
+  lane.runs.push({ id: 'next', status: 'running' });
+  assert.equal(composerReply(lane, 'More'), undefined);
+});
+
+test('inline slash commands complete and run without submitting or replacing the draft', async () => {
+  const make = tag => Object.assign(element(tag), { scrollIntoView() {}, removeAttribute() {} });
+  const input = Object.assign(make('textarea'), new EventTarget());
+  const events = new EventTarget();
+  input.addEventListener = events.addEventListener.bind(events);
+  input.dispatchEvent = events.dispatchEvent.bind(events);
+  input.setSelectionRange = (start, end) => { input.selectionStart = start; input.selectionEnd = end; };
+  const form = make('form');
+  const document = { activeElement: input, createElement: make, createElementNS: (_, tag) => make(tag) };
+  const window = {};
+  vm.runInNewContext(fs.readFileSync(require.resolve('./slash-commands'), 'utf8'), { document, window, Event });
+  let runs = 0;
+  window.convokeSlashCommands.attach({ form, input, commands: () => [
+    { id: 'reasoning', label: '/reasoning', items: () => [{ id: 'high', label: 'High', run: () => runs++ }] },
+  ] });
+  function type(value, caret = value.length) {
+    input.value = value;
+    input.setSelectionRange(caret, caret);
+    input.dispatchEvent(new Event('input'));
+  }
+  const key = key => !input.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }), { key }));
+  type('Keep this /rea');
+  assert.ok(key('Tab'));
+  assert.equal(input.value, 'Keep this /reasoning ');
+  assert.ok(key('Enter'));
+  assert.equal(input.value, 'Keep this');
+  assert.equal(runs, 1);
+  type('Before /rea after', 11);
+  assert.ok(key('Tab'));
+  assert.ok(key('Escape'));
+  assert.equal(input.value, 'Before /rea after');
+  assert.ok(key('Enter'));
+  assert.ok(key('Tab'));
+  assert.equal(input.value, 'Before after');
+  assert.equal(input.selectionStart, 6);
+  type('First line\nNext /reasoning high');
+  assert.ok(key('Enter'));
+  assert.equal(input.value, 'First line\nNext');
+  assert.equal(runs, 3);
+  for (const text of ['https://example.org/rea', 'file /usr/rea', 'Keep /unknown']) {
+    type(text);
+    assert.equal(key('Enter'), false);
+    assert.equal(input.value, text);
+  }
+});
