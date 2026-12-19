@@ -1,6 +1,15 @@
 # Convoke Desktop · private remote preview
 
-A macOS-focused preview based on [maddoxbouldin/Convoke 1.0.22](https://github.com/maddoxbouldin/Convoke/tree/53453d48ad5bce7e9622035fd947cd54db6a453b). This private source snapshot omits upstream CI workflows. [iPhone app and Xcode installation](https://github.com/pradvasishta/convoke-ios).
+A Windows and macOS preview based on [maddoxbouldin/Convoke 1.0.22](https://github.com/maddoxbouldin/Convoke/tree/53453d48ad5bce7e9622035fd947cd54db6a453b). This source snapshot omits upstream CI workflows. [iPhone app and Xcode installation](https://github.com/pradvasishta/convoke-ios).
+
+## Downloads
+
+* [Windows x64 portable ZIP](https://github.com/pradvasishta/convoke-desktop/releases/download/windows-1.0.22-preview.1/Convoke-1.0.22-Windows-x64.zip)
+* [Apple Silicon Mac DMG](https://github.com/pradvasishta/convoke-desktop/releases/tag/desktop-1.0.22-preview.1)
+
+On Windows, right-click the ZIP and select **Extract All**. Choose a short writable path, open **Convoke-win32-x64** and run **Convoke.exe**. Keep the files together. The portable build stores chats and settings in **Data** beside the executable. Back up this folder before replacing the app. The executable is unsigned and has not been launch-tested on Windows. Verify the ZIP against the release checksum before running.
+
+To build on Windows x64 using Node 24, run npm ci followed by npm run package:windows -- --portable. Cross-builds require matching npm platform dependencies and CONVOKE_WINDOWS_ARCH=x64.
 
 ## Run locally
 
